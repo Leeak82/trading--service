@@ -12,7 +12,7 @@ env:
     CARGO_HOME:        "/root/.cargo"
     CARGO_INCREMENTAL: "0"
     RUST_BACKTRACE:    "1"
-    CARGO_BUILD_JOBS:  "0"
+    CARGO_BUILD_JOBS:  "2"
 
 phases:
   install:
