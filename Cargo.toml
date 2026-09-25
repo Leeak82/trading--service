@@ -6,6 +6,7 @@ members = [
     "market-binance",
     "market-polymarket",
     "intelligence-engine",
+    "execution-engine",
     "app",
 ]
 

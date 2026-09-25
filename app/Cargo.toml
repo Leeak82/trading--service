@@ -13,6 +13,7 @@ book-engine        = { path = "../book-engine" }
 market-binance     = { path = "../market-binance" }
 market-polymarket  = { path = "../market-polymarket" }
 intelligence-engine = { path = "../intelligence-engine" }
+execution-engine    = { path = "../execution-engine" }
 tokio              = { workspace = true }
 serde              = { workspace = true }
 serde_json         = { workspace = true }

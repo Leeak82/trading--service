@@ -102,6 +102,10 @@ impl Orchestrator {
             tasks,
         }
     }
+    pub fn take_poly_fill_rx(&mut self) -> Option<mpsc::Receiver<FillEvent>> {
+        self.poly_fill_rx.take()
+    }
+
     pub fn binance_book_live(&self) -> bool {
         self.binance_health_rx.borrow().status.is_usable()
     }

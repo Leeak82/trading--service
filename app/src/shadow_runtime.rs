@@ -1,5 +1,9 @@
-use crate::{config::Phase2Config, orchestrator::Orchestrator};
+use crate::{
+    config::{Phase2Config, Phase3Config},
+    orchestrator::Orchestrator,
+};
 use core_types::order::{MarketId, TokenId};
+use execution_engine::{LedgerStatus, PortfolioSnapshot};
 use intelligence_engine::{
     ActionSide, DecisionEngine, DecisionRequest, PolymarketState, ReferenceTracker,
     ReturnLinearModel, RiskDecision, ShadowRecorder,
@@ -13,14 +17,27 @@ use tokio::{
 };
 use tracing::{debug, info};
 
+pub struct ShadowRuntimeConfig {
+    pub phase2: Phase2Config,
+    pub phase3: Phase3Config,
+    pub binance_symbol: String,
+    pub market_id: String,
+    pub token_id: String,
+}
+
 pub fn spawn_shadow_runtime(
-    cfg: Phase2Config,
-    binance_symbol: String,
-    market_id: String,
-    token_id: String,
+    runtime_cfg: ShadowRuntimeConfig,
     orchestrator: &Orchestrator,
+    accounting_rx: Option<tokio::sync::watch::Receiver<PortfolioSnapshot>>,
     shutdown: Arc<Notify>,
 ) -> JoinHandle<()> {
+    let ShadowRuntimeConfig {
+        phase2: cfg,
+        phase3: phase3_cfg,
+        binance_symbol,
+        market_id,
+        token_id,
+    } = runtime_cfg;
     let binance_book_rx = orchestrator.binance_book_rx.clone();
     let binance_health_rx = orchestrator.binance_health_rx.clone();
     let poly_book_rx = orchestrator.poly_book_rx.clone();
@@ -90,10 +107,21 @@ pub fn spawn_shadow_runtime(
                         }
                     };
 
-                    let account_ready = poly_account_state_rx
+                    let user_account_ready = poly_account_state_rx
                         .as_ref()
                         .map(|rx| *rx.borrow() == AccountState::Ready)
                         .unwrap_or(false);
+                    let accounting = accounting_rx
+                        .as_ref()
+                        .map(|rx| rx.borrow().clone())
+                        .unwrap_or_default();
+                    let accounting_ready = accounting.status == LedgerStatus::Ready;
+                    let account_ready = user_account_ready && accounting_ready;
+                    let target_market = MarketId::new(market_id.clone());
+                    let market_exposure = accounting.market_exposure(&target_market);
+                    let total_exposure = accounting.gross_exposure;
+                    let daily_loss_limit_reached =
+                        accounting.daily_loss_limit_reached(phase3_cfg.max_daily_loss);
 
                     for side in [ActionSide::BuyYes, ActionSide::SellYes] {
                         let result = engine.evaluate(DecisionRequest {
@@ -101,11 +129,11 @@ pub fn spawn_shadow_runtime(
                             reference: &reference,
                             market: &market,
                             account_ready,
-                            daily_loss_limit_reached: false,
+                            daily_loss_limit_reached,
                             side,
                             qty: cfg.shadow_qty,
-                            market_exposure: core_types::numeric::Qty::ZERO,
-                            total_exposure: core_types::numeric::Qty::ZERO,
+                            market_exposure,
+                            total_exposure,
                             latency_allowance: cfg.latency_allowance,
                             safety_buffer: cfg.safety_buffer,
                         });

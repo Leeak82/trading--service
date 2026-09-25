@@ -1,4 +1,5 @@
 use core_types::numeric::{Price, Qty};
+use execution_engine::Value;
 use intelligence_engine::{Edge, FeeSchedule, Probability, Rate, RiskConfig};
 use std::env;
 
@@ -17,6 +18,12 @@ pub struct Phase2Config {
 }
 
 #[derive(Debug, Clone)]
+pub struct Phase3Config {
+    pub live_execution_enabled: bool,
+    pub max_daily_loss: Value,
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub binance_symbol: String,
     pub polymarket_market_id: String,
@@ -26,6 +33,7 @@ pub struct Config {
     pub polymarket_api_passphrase: Option<String>,
     pub polymarket_signer_address: Option<String>,
     pub phase2: Phase2Config,
+    pub phase3: Phase3Config,
     pub log_level: String,
 }
 
@@ -53,6 +61,7 @@ impl Config {
             _ => return Err("POLYMARKET_API_KEY, POLYMARKET_API_SECRET, POLYMARKET_API_PASSPHRASE, and POLYMARKET_SIGNER_ADDRESS must all be set or all absent".to_string()),
         };
         let phase2 = Phase2Config::from_env()?;
+        let phase3 = Phase3Config::from_env()?;
         Ok(Self {
             binance_symbol: binance_symbol.unwrap(),
             polymarket_market_id: polymarket_market_id.unwrap(),
@@ -62,6 +71,7 @@ impl Config {
             polymarket_api_passphrase,
             polymarket_signer_address,
             phase2,
+            phase3,
             log_level: env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string()),
         })
     }
@@ -175,6 +185,38 @@ impl Phase2Config {
     }
 }
 
+impl Default for Phase3Config {
+    fn default() -> Self {
+        Self {
+            live_execution_enabled: false,
+            max_daily_loss: Value::ZERO,
+        }
+    }
+}
+
+impl Phase3Config {
+    fn from_env() -> Result<Self, String> {
+        let mut cfg = Self::default();
+        cfg.live_execution_enabled =
+            env_bool("PHASE3_LIVE_EXECUTION_ENABLED", cfg.live_execution_enabled)?;
+        let loss = env_price(
+            "PHASE3_MAX_DAILY_LOSS",
+            Price::from_f64(cfg.max_daily_loss.raw() as f64 / 1_000_000_000_f64),
+        )?;
+        if loss.raw() < 0 {
+            return Err("PHASE3_MAX_DAILY_LOSS must be non-negative".to_string());
+        }
+        cfg.max_daily_loss = Value::from_raw(i128::from(loss.raw()));
+        if cfg.live_execution_enabled {
+            return Err(
+                "PHASE3_LIVE_EXECUTION_ENABLED cannot be true until the verified wallet signer and order transport are implemented"
+                    .to_string(),
+            );
+        }
+        Ok(cfg)
+    }
+}
+
 fn env_bool(key: &str, default: bool) -> Result<bool, String> {
     match env::var(key) {
         Ok(v) => match v.to_ascii_lowercase().as_str() {
@@ -282,6 +324,7 @@ mod tests {
             polymarket_api_passphrase: None,
             polymarket_signer_address: None,
             phase2: Phase2Config::default(),
+            phase3: Phase3Config::default(),
             log_level: "info".to_string(),
         }
     }
@@ -295,6 +338,7 @@ mod tests {
             polymarket_api_passphrase: Some("p".to_string()),
             polymarket_signer_address: Some("0xabc".to_string()),
             phase2: Phase2Config::default(),
+            phase3: Phase3Config::default(),
             log_level: "info".to_string(),
         }
     }
@@ -330,5 +374,12 @@ mod tests {
             ..Phase2Config::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn phase3_defaults_to_live_execution_off() {
+        let cfg = Phase3Config::default();
+        assert!(!cfg.live_execution_enabled);
+        assert_eq!(cfg.max_daily_loss, Value::ZERO);
     }
 }

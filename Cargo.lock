@@ -33,6 +33,7 @@ dependencies = [
  "anyhow",
  "book-engine",
  "core-types",
+ "execution-engine",
  "intelligence-engine",
  "market-binance",
  "market-polymarket",
@@ -266,6 +267,16 @@ checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
  "windows-sys",
+]
+
+[[package]]
+name = "execution-engine"
+version = "0.1.0"
+dependencies = [
+ "core-types",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
