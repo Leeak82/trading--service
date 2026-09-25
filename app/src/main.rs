@@ -1,14 +1,16 @@
 mod config;
 mod orchestrator;
+mod shadow_runtime;
 
 use config::Config;
 use orchestrator::Orchestrator;
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 use tokio::{
     signal::unix::{signal, SignalKind},
+    sync::Notify,
     time::interval,
 };
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
@@ -45,6 +47,20 @@ async fn main() {
     let mut sigint = signal(SignalKind::interrupt()).expect("SIGINT handler");
 
     let orchestrator = Orchestrator::start(&cfg).await;
+    let shadow_shutdown = Arc::new(Notify::new());
+    let shadow_task = if cfg.phase2.shadow_enabled {
+        Some(shadow_runtime::spawn_shadow_runtime(
+            cfg.phase2.clone(),
+            cfg.binance_symbol.clone(),
+            cfg.polymarket_market_id.clone(),
+            cfg.polymarket_token_id.clone(),
+            &orchestrator,
+            Arc::clone(&shadow_shutdown),
+        ))
+    } else {
+        info!("[phase2-shadow] disabled by configuration");
+        None
+    };
     let mut health_tick = interval(Duration::from_secs(30));
     health_tick.tick().await;
 
@@ -56,6 +72,12 @@ async fn main() {
         }
     }
 
+    shadow_shutdown.notify_one();
+    if let Some(task) = shadow_task {
+        if let Err(e) = task.await {
+            warn!("[phase2-shadow] task join error: {:?}", e);
+        }
+    }
     orchestrator.shutdown().await;
     info!("trading-service stopped cleanly");
 }

@@ -1,5 +1,5 @@
 use crate::config::Config;
-use core_types::{book::BookSnapshot, feed::FeedHealth, order::FillEvent};
+use core_types::{book::BookSnapshot, feed::FeedHealth, numeric::Price, order::FillEvent};
 use market_binance::feed::BinanceFeed;
 use market_polymarket::{
     feed::PolymarketFeed,
@@ -16,6 +16,7 @@ pub struct Orchestrator {
     pub binance_book_rx: watch::Receiver<Option<BookSnapshot>>,
     pub binance_health_rx: watch::Receiver<FeedHealth>,
     pub poly_book_rx: watch::Receiver<Option<BookSnapshot>>,
+    pub poly_tick_size_rx: watch::Receiver<Option<Price>>,
     pub poly_health_rx: watch::Receiver<FeedHealth>,
     pub poly_fill_rx: Option<mpsc::Receiver<FillEvent>>,
     pub poly_user_health_rx: Option<watch::Receiver<FeedHealth>>,
@@ -42,6 +43,7 @@ impl Orchestrator {
         let (poly_feed, poly_handle) =
             PolymarketFeed::new(&cfg.polymarket_market_id, &cfg.polymarket_token_id);
         let poly_book_rx = poly_handle.book_rx.clone();
+        let poly_tick_size_rx = poly_handle.tick_size_rx.clone();
         let poly_health_rx = poly_handle.health_rx.clone();
         let poly_shutdown = Arc::clone(&poly_handle.shutdown);
         let poly_task = tokio::spawn(async move { poly_feed.run().await });
@@ -89,6 +91,7 @@ impl Orchestrator {
             binance_book_rx,
             binance_health_rx,
             poly_book_rx,
+            poly_tick_size_rx,
             poly_health_rx,
             poly_fill_rx,
             poly_user_health_rx,

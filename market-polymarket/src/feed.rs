@@ -10,7 +10,7 @@ use core_types::{
     book::{BookLevel, BookSnapshot},
     error::BotError,
     feed::{FeedHealth, FeedStatus},
-    numeric::{Qty, Timestamp},
+    numeric::{Price, Qty, Timestamp},
     order::Side,
 };
 use futures::{SinkExt, StreamExt};
@@ -34,6 +34,7 @@ const BACKOFF_MULTIPLIER: u64 = 2;
 #[derive(Clone)]
 pub struct PolymarketFeedHandle {
     pub book_rx: watch::Receiver<Option<BookSnapshot>>,
+    pub tick_size_rx: watch::Receiver<Option<Price>>,
     pub health_rx: watch::Receiver<FeedHealth>,
     pub shutdown: Arc<Notify>,
 }
@@ -55,6 +56,7 @@ pub struct PolymarketFeed {
     token_id: String,
     http: reqwest::Client,
     book_tx: watch::Sender<Option<BookSnapshot>>,
+    tick_size_tx: watch::Sender<Option<Price>>,
     health_tx: watch::Sender<FeedHealth>,
     shutdown: Arc<Notify>,
 }
@@ -65,10 +67,12 @@ impl PolymarketFeed {
         token_id: impl Into<String>,
     ) -> (Self, PolymarketFeedHandle) {
         let (book_tx, book_rx) = watch::channel(None);
+        let (tick_size_tx, tick_size_rx) = watch::channel(None);
         let (health_tx, health_rx) = watch::channel(FeedHealth::new());
         let shutdown = Arc::new(Notify::new());
         let handle = PolymarketFeedHandle {
             book_rx,
+            tick_size_rx,
             health_rx,
             shutdown: Arc::clone(&shutdown),
         };
@@ -77,6 +81,7 @@ impl PolymarketFeed {
             token_id: token_id.into(),
             http: reqwest::Client::new(),
             book_tx,
+            tick_size_tx,
             health_tx,
             shutdown,
         };
@@ -400,6 +405,7 @@ impl PolymarketFeed {
             if let Ok(snapshot) = book.snapshot() {
                 let _ = self.book_tx.send(Some(snapshot));
             }
+            let _ = self.tick_size_tx.send(book.tick_size());
         }
     }
 }

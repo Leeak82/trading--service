@@ -1,4 +1,20 @@
+use core_types::numeric::{Price, Qty};
+use intelligence_engine::{Edge, FeeSchedule, Probability, Rate, RiskConfig};
 use std::env;
+
+#[derive(Debug, Clone)]
+pub struct Phase2Config {
+    pub shadow_enabled: bool,
+    pub decision_interval_ms: u64,
+    pub reference_window: usize,
+    pub base_probability: Probability,
+    pub probability_raw_per_return_ppm: i64,
+    pub risk: RiskConfig,
+    pub latency_allowance: Price,
+    pub safety_buffer: Price,
+    pub shadow_qty: Qty,
+    pub fee_schedule: FeeSchedule,
+}
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -9,6 +25,7 @@ pub struct Config {
     pub polymarket_api_secret: Option<String>,
     pub polymarket_api_passphrase: Option<String>,
     pub polymarket_signer_address: Option<String>,
+    pub phase2: Phase2Config,
     pub log_level: String,
 }
 
@@ -35,6 +52,7 @@ impl Config {
             (None, None, None, None) => (None, None, None, None),
             _ => return Err("POLYMARKET_API_KEY, POLYMARKET_API_SECRET, POLYMARKET_API_PASSPHRASE, and POLYMARKET_SIGNER_ADDRESS must all be set or all absent".to_string()),
         };
+        let phase2 = Phase2Config::from_env()?;
         Ok(Self {
             binance_symbol: binance_symbol.unwrap(),
             polymarket_market_id: polymarket_market_id.unwrap(),
@@ -43,6 +61,7 @@ impl Config {
             polymarket_api_secret,
             polymarket_api_passphrase,
             polymarket_signer_address,
+            phase2,
             log_level: env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string()),
         })
     }
@@ -52,6 +71,192 @@ impl Config {
             && self.polymarket_api_passphrase.is_some()
             && self.polymarket_signer_address.is_some()
     }
+}
+
+impl Default for Phase2Config {
+    fn default() -> Self {
+        Self {
+            shadow_enabled: true,
+            decision_interval_ms: 250,
+            reference_window: 20,
+            base_probability: Probability::from_raw(500_000_000).expect("valid default"),
+            probability_raw_per_return_ppm: 100,
+            risk: RiskConfig {
+                max_reference_age_ms: 1_500,
+                max_market_age_ms: 1_500,
+                min_net_edge: Edge::from_raw(20_000_000),
+                max_slippage_per_share: Price::from_f64(0.01),
+                max_order_qty: Qty::from_f64(1.0),
+                max_market_exposure: Qty::from_f64(5.0),
+                max_total_exposure: Qty::from_f64(10.0),
+                kill_switch: false,
+            },
+            latency_allowance: Price::from_f64(0.005),
+            safety_buffer: Price::from_f64(0.01),
+            shadow_qty: Qty::from_f64(1.0),
+            fee_schedule: FeeSchedule::unknown(),
+        }
+    }
+}
+
+impl Phase2Config {
+    fn from_env() -> Result<Self, String> {
+        let mut cfg = Self::default();
+        cfg.shadow_enabled = env_bool("PHASE2_SHADOW_ENABLED", cfg.shadow_enabled)?;
+        cfg.decision_interval_ms =
+            env_u64("PHASE2_DECISION_INTERVAL_MS", cfg.decision_interval_ms)?;
+        cfg.reference_window = env_usize("PHASE2_REFERENCE_WINDOW", cfg.reference_window)?;
+        cfg.base_probability = Probability::from_price(env_price(
+            "PHASE2_BASE_PROBABILITY",
+            cfg.base_probability.to_price(),
+        )?)?;
+        cfg.probability_raw_per_return_ppm = env_i64(
+            "PHASE2_PROB_RAW_PER_RETURN_PPM",
+            cfg.probability_raw_per_return_ppm,
+        )?;
+        cfg.risk.max_reference_age_ms =
+            env_u64("PHASE2_MAX_REFERENCE_AGE_MS", cfg.risk.max_reference_age_ms)?;
+        cfg.risk.max_market_age_ms =
+            env_u64("PHASE2_MAX_MARKET_AGE_MS", cfg.risk.max_market_age_ms)?;
+        cfg.risk.min_net_edge = Edge::from_raw(
+            env_price("PHASE2_MIN_NET_EDGE", Price(cfg.risk.min_net_edge.raw()))?.raw(),
+        );
+        cfg.risk.max_slippage_per_share =
+            env_price("PHASE2_MAX_SLIPPAGE", cfg.risk.max_slippage_per_share)?;
+        cfg.risk.max_order_qty = env_qty("PHASE2_MAX_ORDER_QTY", cfg.risk.max_order_qty)?;
+        cfg.risk.max_market_exposure =
+            env_qty("PHASE2_MAX_MARKET_EXPOSURE", cfg.risk.max_market_exposure)?;
+        cfg.risk.max_total_exposure =
+            env_qty("PHASE2_MAX_TOTAL_EXPOSURE", cfg.risk.max_total_exposure)?;
+        cfg.risk.kill_switch = env_bool("PHASE2_KILL_SWITCH", cfg.risk.kill_switch)?;
+        cfg.latency_allowance = env_price("PHASE2_LATENCY_ALLOWANCE", cfg.latency_allowance)?;
+        cfg.safety_buffer = env_price("PHASE2_SAFETY_BUFFER", cfg.safety_buffer)?;
+        cfg.shadow_qty = env_qty("PHASE2_SHADOW_QTY", cfg.shadow_qty)?;
+        cfg.fee_schedule = fee_schedule_from_env()?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.decision_interval_ms == 0 {
+            return Err("PHASE2_DECISION_INTERVAL_MS must be > 0".to_string());
+        }
+        if self.reference_window < 2 {
+            return Err("PHASE2_REFERENCE_WINDOW must be >= 2".to_string());
+        }
+        if self.risk.max_reference_age_ms == 0 || self.risk.max_market_age_ms == 0 {
+            return Err("Phase 2 max state ages must be > 0".to_string());
+        }
+        if self.risk.min_net_edge.raw() < 0
+            || self.risk.max_slippage_per_share.raw() < 0
+            || self.latency_allowance.raw() < 0
+            || self.safety_buffer.raw() < 0
+        {
+            return Err("Phase 2 edge/cost limits must be non-negative".to_string());
+        }
+        if self.shadow_qty.raw() <= 0
+            || self.risk.max_order_qty.raw() <= 0
+            || self.risk.max_market_exposure.raw() <= 0
+            || self.risk.max_total_exposure.raw() <= 0
+        {
+            return Err("Phase 2 quantity/exposure limits must be positive".to_string());
+        }
+        if self.shadow_qty.raw() > self.risk.max_order_qty.raw() {
+            return Err("PHASE2_SHADOW_QTY exceeds PHASE2_MAX_ORDER_QTY".to_string());
+        }
+        if self.risk.max_order_qty.raw() > self.risk.max_market_exposure.raw()
+            || self.risk.max_market_exposure.raw() > self.risk.max_total_exposure.raw()
+        {
+            return Err(
+                "Phase 2 exposure limits must satisfy order <= market <= total".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn env_bool(key: &str, default: bool) -> Result<bool, String> {
+    match env::var(key) {
+        Ok(v) => match v.to_ascii_lowercase().as_str() {
+            "true" | "1" | "yes" => Ok(true),
+            "false" | "0" | "no" => Ok(false),
+            _ => Err(format!("{key} must be true/false")),
+        },
+        Err(_) => Ok(default),
+    }
+}
+
+fn env_u64(key: &str, default: u64) -> Result<u64, String> {
+    match env::var(key) {
+        Ok(v) => v.parse::<u64>().map_err(|e| format!("{key}: {e}")),
+        Err(_) => Ok(default),
+    }
+}
+
+fn env_usize(key: &str, default: usize) -> Result<usize, String> {
+    match env::var(key) {
+        Ok(v) => v.parse::<usize>().map_err(|e| format!("{key}: {e}")),
+        Err(_) => Ok(default),
+    }
+}
+
+fn env_i64(key: &str, default: i64) -> Result<i64, String> {
+    match env::var(key) {
+        Ok(v) => v.parse::<i64>().map_err(|e| format!("{key}: {e}")),
+        Err(_) => Ok(default),
+    }
+}
+
+fn env_price(key: &str, default: Price) -> Result<Price, String> {
+    match env::var(key) {
+        Ok(v) => v.parse::<Price>().map_err(|e| format!("{key}: {e}")),
+        Err(_) => Ok(default),
+    }
+}
+
+fn env_qty(key: &str, default: Qty) -> Result<Qty, String> {
+    match env::var(key) {
+        Ok(v) => v.parse::<Qty>().map_err(|e| format!("{key}: {e}")),
+        Err(_) => Ok(default),
+    }
+}
+
+fn env_rate_required(key: &str) -> Result<Rate, String> {
+    let value = env::var(key).map_err(|_| format!("{key} is required when fees are enabled"))?;
+    let price = value.parse::<Price>().map_err(|e| format!("{key}: {e}"))?;
+    Rate::from_raw(price.raw()).map_err(|e| format!("{key}: {e}"))
+}
+
+fn env_rate_optional(key: &str) -> Result<Rate, String> {
+    match env::var(key) {
+        Ok(v) => {
+            let price = v.parse::<Price>().map_err(|e| format!("{key}: {e}"))?;
+            Rate::from_raw(price.raw()).map_err(|e| format!("{key}: {e}"))
+        }
+        Err(_) => Ok(Rate::ZERO),
+    }
+}
+
+fn fee_schedule_from_env() -> Result<FeeSchedule, String> {
+    let raw = match env::var("POLYMARKET_FEES_ENABLED") {
+        Ok(v) => v,
+        Err(_) => return Ok(FeeSchedule::unknown()),
+    };
+    let enabled = match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => true,
+        "false" | "0" | "no" => false,
+        _ => return Err("POLYMARKET_FEES_ENABLED must be true/false".to_string()),
+    };
+    if !enabled {
+        return Ok(FeeSchedule::fee_free());
+    }
+    Ok(FeeSchedule {
+        known: true,
+        fees_enabled: true,
+        taker_fee_rate: env_rate_required("POLYMARKET_TAKER_FEE_RATE")?,
+        maker_fee_rate: env_rate_optional("POLYMARKET_MAKER_FEE_RATE")?,
+        maker_rebate_rate: env_rate_optional("POLYMARKET_MAKER_REBATE_RATE")?,
+    })
 }
 
 fn require_env(key: &str, errors: &mut Vec<String>) -> Option<String> {
@@ -76,6 +281,7 @@ mod tests {
             polymarket_api_secret: None,
             polymarket_api_passphrase: None,
             polymarket_signer_address: None,
+            phase2: Phase2Config::default(),
             log_level: "info".to_string(),
         }
     }
@@ -88,6 +294,7 @@ mod tests {
             polymarket_api_secret: Some("s".to_string()),
             polymarket_api_passphrase: Some("p".to_string()),
             polymarket_signer_address: Some("0xabc".to_string()),
+            phase2: Phase2Config::default(),
             log_level: "info".to_string(),
         }
     }
@@ -98,5 +305,30 @@ mod tests {
     #[test]
     fn test_with_creds() {
         assert!(cfg_with_creds().has_polymarket_credentials());
+    }
+
+    #[test]
+    fn phase2_default_is_valid_and_fee_unknown() {
+        let cfg = Phase2Config::default();
+        assert!(cfg.validate().is_ok());
+        assert!(!cfg.fee_schedule.known);
+        assert!(cfg.shadow_enabled);
+    }
+
+    #[test]
+    fn phase2_rejects_invalid_exposure_ordering() {
+        let mut cfg = Phase2Config::default();
+        cfg.risk.max_order_qty = Qty::from_f64(6.0);
+        cfg.risk.max_market_exposure = Qty::from_f64(5.0);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn phase2_rejects_zero_decision_interval() {
+        let cfg = Phase2Config {
+            decision_interval_ms: 0,
+            ..Phase2Config::default()
+        };
+        assert!(cfg.validate().is_err());
     }
 }
