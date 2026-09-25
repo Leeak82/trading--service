@@ -4,6 +4,7 @@ mod orchestrator;
 mod shadow_runtime;
 
 use config::Config;
+use core_types::order::TokenId;
 use orchestrator::Orchestrator;
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -63,6 +64,57 @@ async fn main() {
     let accounting_rx = accounting_runtime
         .as_ref()
         .map(|runtime| runtime.snapshot_rx.clone());
+
+    let mut accounting_address = cfg.accounting_address_hint();
+    let _execution_client = if let Some(sdk_cfg) = cfg.sdk_execution_config() {
+        match market_polymarket::PolymarketSdkExecution::connect(sdk_cfg).await {
+            Ok(client) => {
+                accounting_address = Some(client.account_address());
+                match client
+                    .preflight(&TokenId::new(cfg.polymarket_token_id.clone()))
+                    .await
+                {
+                    Ok(preflight) => info!(
+                        account = %preflight.account_address,
+                        buy_ready = preflight.buy_ready(),
+                        sell_ready = preflight.sell_ready(),
+                        closed_only = preflight.closed_only,
+                        "[phase3-execution] read-only preflight complete"
+                    ),
+                    Err(error) => warn!("[phase3-execution] preflight unavailable: {error}"),
+                }
+                Some(client)
+            }
+            Err(error) => {
+                warn!("[phase3-execution] signer/auth validation unavailable: {error}");
+                None
+            }
+        }
+    } else {
+        info!(
+            "[phase3-execution] signing client not configured; live execution remains unavailable"
+        );
+        None
+    };
+
+    if let (Some(runtime), Some(account)) = (&accounting_runtime, accounting_address) {
+        match market_polymarket::fetch_position_bootstrap(&account).await {
+            Ok(bootstrap) => {
+                let position_count = bootstrap.positions.len();
+                match runtime.bootstrap_tx.send(bootstrap).await {
+                    Ok(()) => info!(
+                        positions = position_count,
+                        daily_pnl_known = false,
+                        "[phase3-accounting] authoritative position bootstrap submitted"
+                    ),
+                    Err(_) => warn!("[phase3-accounting] bootstrap channel closed before seed"),
+                }
+            }
+            Err(error) => warn!("[phase3-accounting] position bootstrap unavailable: {error}"),
+        }
+    } else if accounting_runtime.is_some() {
+        warn!("[phase3-accounting] no trustworthy account/funder address; ledger remains uninitialized");
+    }
 
     let shadow_shutdown = Arc::new(Notify::new());
     let shadow_task = if cfg.phase2.shadow_enabled {

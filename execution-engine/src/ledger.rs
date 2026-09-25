@@ -41,6 +41,7 @@ pub struct LedgerBootstrap {
     pub as_of: Timestamp,
     pub positions: Vec<BootstrapPosition>,
     pub realized_pnl_today: Value,
+    pub daily_pnl_known: bool,
     pub fees_paid_today: Value,
 }
 
@@ -85,6 +86,7 @@ pub struct PortfolioSnapshot {
     pub gross_exposure: Qty,
     pub market_exposures: Vec<MarketExposure>,
     pub realized_pnl_today: Value,
+    pub daily_pnl_known: bool,
     pub fees_paid_today: Value,
     pub position_count: usize,
     pub fills_applied: u64,
@@ -102,7 +104,7 @@ impl PortfolioSnapshot {
     }
 
     pub fn daily_loss_limit_reached(&self, max_daily_loss: Value) -> bool {
-        if self.status != LedgerStatus::Ready || max_daily_loss.raw() < 0 {
+        if self.status != LedgerStatus::Ready || !self.daily_pnl_known || max_daily_loss.raw() < 0 {
             return true;
         }
         if max_daily_loss == Value::ZERO {
@@ -119,6 +121,7 @@ impl Default for PortfolioSnapshot {
             gross_exposure: Qty::ZERO,
             market_exposures: Vec::new(),
             realized_pnl_today: Value::ZERO,
+            daily_pnl_known: false,
             fees_paid_today: Value::ZERO,
             position_count: 0,
             fills_applied: 0,
@@ -146,6 +149,7 @@ pub struct PortfolioLedger {
     status: LedgerStatus,
     positions: HashMap<PositionKey, Position>,
     realized_pnl_today: Value,
+    daily_pnl_known: bool,
     fees_paid_today: Value,
     fills_applied: u64,
     pending_fills: VecDeque<FillEvent>,
@@ -166,6 +170,7 @@ impl PortfolioLedger {
             status: LedgerStatus::Uninitialized,
             positions: HashMap::new(),
             realized_pnl_today: Value::ZERO,
+            daily_pnl_known: false,
             fees_paid_today: Value::ZERO,
             fills_applied: 0,
             pending_fills: VecDeque::new(),
@@ -207,6 +212,7 @@ impl PortfolioLedger {
             gross_exposure: Qty(gross_raw),
             market_exposures,
             realized_pnl_today: self.realized_pnl_today,
+            daily_pnl_known: self.daily_pnl_known,
             fees_paid_today: self.fees_paid_today,
             position_count: self.positions.values().filter(|p| p.qty.raw() > 0).count(),
             fills_applied: self.fills_applied,
@@ -235,7 +241,7 @@ impl PortfolioLedger {
     }
 
     pub fn daily_loss_limit_reached(&self, max_daily_loss: Value) -> bool {
-        if self.status != LedgerStatus::Ready || max_daily_loss.raw() < 0 {
+        if self.status != LedgerStatus::Ready || !self.daily_pnl_known || max_daily_loss.raw() < 0 {
             return true;
         }
         if max_daily_loss == Value::ZERO {
@@ -283,6 +289,7 @@ impl PortfolioLedger {
 
         self.positions = positions;
         self.realized_pnl_today = bootstrap.realized_pnl_today;
+        self.daily_pnl_known = bootstrap.daily_pnl_known;
         self.fees_paid_today = bootstrap.fees_paid_today;
         self.status = LedgerStatus::Ready;
 
@@ -437,6 +444,7 @@ mod tests {
             as_of: Timestamp(as_of),
             positions: vec![],
             realized_pnl_today: Value::ZERO,
+            daily_pnl_known: true,
             fees_paid_today: Value::ZERO,
         }
     }
@@ -528,6 +536,7 @@ mod tests {
                     },
                 }],
                 realized_pnl_today: Value::ZERO,
+                daily_pnl_known: true,
                 fees_paid_today: Value::ZERO,
             })
             .unwrap();
@@ -549,5 +558,17 @@ mod tests {
             .observe_fill(fill("sell", Side::Ask, 0.5, 1.0, 2))
             .unwrap();
         assert!(ledger.daily_loss_limit_reached(Value::ZERO));
+    }
+
+    #[test]
+    fn unknown_daily_pnl_fails_closed() {
+        let mut ledger = PortfolioLedger::new();
+        let mut bootstrap = empty_bootstrap(0);
+        bootstrap.daily_pnl_known = false;
+        ledger.bootstrap(bootstrap).unwrap();
+        assert!(ledger.daily_loss_limit_reached(Value::from_raw(1_000_000_000)));
+        assert!(ledger
+            .snapshot()
+            .daily_loss_limit_reached(Value::from_raw(1_000_000_000)));
     }
 }

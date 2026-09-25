@@ -30,6 +30,7 @@ pub struct OrderIntent {
     pub liquidity: LiquidityIntent,
     pub time_in_force: TimeInForce,
     pub created_at: Timestamp,
+    pub expires_at: Option<Timestamp>,
 }
 
 impl OrderIntent {
@@ -48,6 +49,21 @@ impl OrderIntent {
             return Err(OrderLifecycleError::InvalidIntent(
                 "order quantity must be positive".to_string(),
             ));
+        }
+        match (self.time_in_force, self.expires_at) {
+            (TimeInForce::GoodTilDate, Some(expires_at))
+                if expires_at.as_ms() > self.created_at.as_ms() => {}
+            (TimeInForce::GoodTilDate, _) => {
+                return Err(OrderLifecycleError::InvalidIntent(
+                    "GTD orders require an expiration after creation".to_string(),
+                ));
+            }
+            (_, Some(_)) => {
+                return Err(OrderLifecycleError::InvalidIntent(
+                    "expiration is only valid for GTD orders".to_string(),
+                ));
+            }
+            (_, None) => {}
         }
         Ok(())
     }
@@ -159,6 +175,7 @@ mod tests {
             liquidity: LiquidityIntent::Maker,
             time_in_force: TimeInForce::GoodTilCancelled,
             created_at: Timestamp(1),
+            expires_at: None,
         }
     }
 
@@ -183,11 +200,39 @@ mod tests {
     }
 
     #[test]
+    fn lifecycle_allows_cancel_after_partial_fill() {
+        let mut order = ManagedOrder::new(intent()).unwrap();
+        order.acknowledge("venue-1".to_string()).unwrap();
+        order.apply_fill(Qty::from_f64(0.5)).unwrap();
+        order.cancel().unwrap();
+        assert_eq!(order.state, OrderState::Cancelled);
+        assert_eq!(order.filled_qty, Qty::from_f64(0.5));
+    }
+
+    #[test]
     fn intent_rejects_boundary_prices() {
         let mut value = intent();
         value.price = Price::ZERO;
         assert!(value.validate().is_err());
         value.price = Price::from_f64(1.0);
+        assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn gtd_requires_future_expiration() {
+        let mut value = intent();
+        value.time_in_force = TimeInForce::GoodTilDate;
+        assert!(value.validate().is_err());
+        value.expires_at = Some(Timestamp(1));
+        assert!(value.validate().is_err());
+        value.expires_at = Some(Timestamp(2));
+        assert!(value.validate().is_ok());
+    }
+
+    #[test]
+    fn non_gtd_rejects_expiration() {
+        let mut value = intent();
+        value.expires_at = Some(Timestamp(2));
         assert!(value.validate().is_err());
     }
 }

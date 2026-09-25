@@ -122,6 +122,7 @@ mod tests {
                 as_of: Timestamp(10),
                 positions: vec![],
                 realized_pnl_today: Value::ZERO,
+                daily_pnl_known: true,
                 fees_paid_today: Value::ZERO,
             })
             .await
