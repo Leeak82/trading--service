@@ -19,6 +19,12 @@ pub enum StateError {
     NonPositivePrice,
     #[error("feed is not usable")]
     FeedUnusable,
+    #[error("snapshot is stale")]
+    SnapshotStale,
+    #[error("snapshot timestamp is in the future")]
+    SnapshotFromFuture,
+    #[error("snapshot timestamp moved backwards")]
+    NonMonotonicSnapshot,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,7 +76,10 @@ impl ReferenceState {
     }
 
     pub fn is_usable_at(&self, now_ms: u64, max_age_ms: u64) -> bool {
-        self.book_valid && self.feed_status.is_usable() && self.age_ms(now_ms) <= max_age_ms
+        self.book_valid
+            && self.feed_status.is_usable()
+            && self.timestamp.as_ms() <= now_ms
+            && self.age_ms(now_ms) <= max_age_ms
     }
 }
 
@@ -144,7 +153,10 @@ impl PolymarketState {
     }
 
     pub fn is_usable_at(&self, now_ms: u64, max_age_ms: u64) -> bool {
-        self.book_valid && self.feed_status.is_usable() && self.age_ms(now_ms) <= max_age_ms
+        self.book_valid
+            && self.feed_status.is_usable()
+            && self.timestamp.as_ms() <= now_ms
+            && self.age_ms(now_ms) <= max_age_ms
     }
 }
 
@@ -152,6 +164,8 @@ impl PolymarketState {
 pub struct ReferenceTracker {
     capacity: usize,
     mids: VecDeque<Price>,
+    last_update_id: Option<u64>,
+    last_timestamp_ms: Option<u64>,
 }
 
 impl ReferenceTracker {
@@ -159,6 +173,8 @@ impl ReferenceTracker {
         Self {
             capacity: capacity.max(2),
             mids: VecDeque::new(),
+            last_update_id: None,
+            last_timestamp_ms: None,
         }
     }
 
@@ -167,10 +183,25 @@ impl ReferenceTracker {
         symbol: impl Into<String>,
         book: &BookSnapshot,
         feed_status: FeedStatus,
+        now_ms: u64,
+        max_age_ms: u64,
     ) -> Result<ReferenceState, StateError> {
         if !feed_status.is_usable() {
             return Err(StateError::FeedUnusable);
         }
+        if book.captured_at_ms > now_ms {
+            return Err(StateError::SnapshotFromFuture);
+        }
+        if now_ms - book.captured_at_ms > max_age_ms {
+            return Err(StateError::SnapshotStale);
+        }
+        if self
+            .last_timestamp_ms
+            .is_some_and(|last| book.captured_at_ms < last)
+        {
+            return Err(StateError::NonMonotonicSnapshot);
+        }
+
         let bid = book.best_bid().ok_or(StateError::MissingTopOfBook)?.price;
         let ask = book.best_ask().ok_or(StateError::MissingTopOfBook)?.price;
         if !bid.is_positive() || !ask.is_positive() {
@@ -179,15 +210,22 @@ impl ReferenceTracker {
         if ask < bid {
             return Err(StateError::InvalidTopOfBook);
         }
-        let mid = Price((bid.raw() + ask.raw()) / 2);
-        if self.mids.len() == self.capacity {
-            self.mids.pop_front();
+
+        let duplicate = self.last_update_id == Some(book.last_update_id)
+            && self.last_timestamp_ms == Some(book.captured_at_ms);
+        if !duplicate {
+            let mid = Price((bid.raw() + ask.raw()) / 2);
+            if self.mids.len() == self.capacity {
+                self.mids.pop_front();
+            }
+            self.mids.push_back(mid);
+            self.last_update_id = Some(book.last_update_id);
+            self.last_timestamp_ms = Some(book.captured_at_ms);
         }
-        self.mids.push_back(mid);
 
         let recent_return_ppm = if self.mids.len() >= 2 {
-            let first = self.mids.front().unwrap().raw() as i128;
-            let last = self.mids.back().unwrap().raw() as i128;
+            let first = self.mids.front().expect("len checked").raw() as i128;
+            let last = self.mids.back().expect("len checked").raw() as i128;
             ((last - first) * 1_000_000_i128 / first) as i64
         } else {
             0
@@ -231,11 +269,11 @@ mod tracker_tests {
     fn tracker_derives_return_and_volatility() {
         let mut t = ReferenceTracker::new(4);
         let first = t
-            .observe("BTCUSDT", &book(100.0, 1), FeedStatus::Live)
+            .observe("BTCUSDT", &book(100.0, 1), FeedStatus::Live, 1, 100)
             .unwrap();
         assert_eq!(first.recent_return_ppm, 0);
         let second = t
-            .observe("BTCUSDT", &book(101.0, 2), FeedStatus::Live)
+            .observe("BTCUSDT", &book(101.0, 2), FeedStatus::Live, 2, 100)
             .unwrap();
         assert_eq!(second.recent_return_ppm, 10_000);
         assert_eq!(second.volatility_ppm, 10_000);
@@ -246,14 +284,57 @@ mod tracker_tests {
     fn unusable_reference_does_not_contaminate_history() {
         let mut t = ReferenceTracker::new(4);
         assert!(matches!(
-            t.observe("BTCUSDT", &book(100.0, 1), FeedStatus::Stale),
+            t.observe("BTCUSDT", &book(100.0, 1), FeedStatus::Stale, 1, 100),
             Err(StateError::FeedUnusable)
         ));
         let live = t
-            .observe("BTCUSDT", &book(101.0, 2), FeedStatus::Live)
+            .observe("BTCUSDT", &book(101.0, 2), FeedStatus::Live, 2, 100)
             .unwrap();
         assert_eq!(live.recent_return_ppm, 0);
         assert_eq!(live.volatility_ppm, 0);
+    }
+
+    #[test]
+    fn stale_reference_does_not_contaminate_history() {
+        let mut t = ReferenceTracker::new(4);
+        assert!(matches!(
+            t.observe("BTCUSDT", &book(100.0, 1), FeedStatus::Live, 1_000, 10),
+            Err(StateError::SnapshotStale)
+        ));
+        let fresh = t
+            .observe("BTCUSDT", &book(101.0, 1_001), FeedStatus::Live, 1_001, 10)
+            .unwrap();
+        assert_eq!(fresh.recent_return_ppm, 0);
+        assert_eq!(fresh.volatility_ppm, 0);
+    }
+
+    #[test]
+    fn duplicate_reference_snapshot_is_not_added_twice() {
+        let mut t = ReferenceTracker::new(4);
+        t.observe("BTCUSDT", &book(100.0, 1), FeedStatus::Live, 1, 100)
+            .unwrap();
+        t.observe("BTCUSDT", &book(100.0, 1), FeedStatus::Live, 1, 100)
+            .unwrap();
+        let next = t
+            .observe("BTCUSDT", &book(101.0, 2), FeedStatus::Live, 2, 100)
+            .unwrap();
+        assert_eq!(next.recent_return_ppm, 10_000);
+        assert_eq!(next.volatility_ppm, 10_000);
+    }
+
+    #[test]
+    fn future_and_out_of_order_snapshots_are_rejected() {
+        let mut t = ReferenceTracker::new(4);
+        assert!(matches!(
+            t.observe("BTCUSDT", &book(100.0, 10), FeedStatus::Live, 9, 100),
+            Err(StateError::SnapshotFromFuture)
+        ));
+        t.observe("BTCUSDT", &book(100.0, 10), FeedStatus::Live, 10, 100)
+            .unwrap();
+        assert!(matches!(
+            t.observe("BTCUSDT", &book(99.0, 9), FeedStatus::Live, 10, 100),
+            Err(StateError::NonMonotonicSnapshot)
+        ));
     }
 
     #[test]

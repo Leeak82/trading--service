@@ -74,10 +74,11 @@ pub fn evaluate_risk(cfg: &RiskConfig, input: RiskCheckInput<'_>) -> RiskDecisio
     if !input.reference.book_valid {
         return RiskDecision::Rejected(ReferenceBookInvalid);
     }
-    if input
-        .now_ms
-        .saturating_sub(input.reference.timestamp.as_ms())
-        > cfg.max_reference_age_ms
+    if input.reference.timestamp.as_ms() > input.now_ms
+        || input
+            .now_ms
+            .saturating_sub(input.reference.timestamp.as_ms())
+            > cfg.max_reference_age_ms
     {
         return RiskDecision::Rejected(ReferenceStateStale);
     }
@@ -88,7 +89,9 @@ pub fn evaluate_risk(cfg: &RiskConfig, input: RiskCheckInput<'_>) -> RiskDecisio
     if !input.market.book_valid {
         return RiskDecision::Rejected(MarketBookInvalid);
     }
-    if input.now_ms.saturating_sub(input.market.timestamp.as_ms()) > cfg.max_market_age_ms {
+    if input.market.timestamp.as_ms() > input.now_ms
+        || input.now_ms.saturating_sub(input.market.timestamp.as_ms()) > cfg.max_market_age_ms
+    {
         return RiskDecision::Rejected(MarketStateStale);
     }
     if !input.account_ready {
@@ -287,6 +290,23 @@ mod tests {
             RiskDecision::Rejected(RiskRejectionReason::MarketStateStale)
         );
     }
+    #[test]
+    fn future_dated_states_are_rejected() {
+        let (mut r, mut p) = states(100);
+        r.timestamp = core_types::numeric::Timestamp(200);
+        assert_eq!(
+            evaluate_risk(&cfg(), input(&r, &p, 150)),
+            RiskDecision::Rejected(RiskRejectionReason::ReferenceStateStale)
+        );
+
+        r.timestamp = core_types::numeric::Timestamp(100);
+        p.timestamp = core_types::numeric::Timestamp(200);
+        assert_eq!(
+            evaluate_risk(&cfg(), input(&r, &p, 150)),
+            RiskDecision::Rejected(RiskRejectionReason::MarketStateStale)
+        );
+    }
+
     #[test]
     fn market_feed_unhealthy_rejected() {
         let (r, mut p) = states(100);

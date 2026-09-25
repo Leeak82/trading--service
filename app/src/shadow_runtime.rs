@@ -59,10 +59,13 @@ pub fn spawn_shadow_runtime(
                         None => continue,
                     };
 
+                    let now_ms = core_types::numeric::Timestamp::now_ms().as_ms();
                     let reference = match tracker.observe(
                         binance_symbol.clone(),
                         &binance_book,
                         binance_health_rx.borrow().status,
+                        now_ms,
+                        cfg.risk.max_reference_age_ms,
                     ) {
                         Ok(state) => state,
                         Err(err) => {
@@ -94,7 +97,7 @@ pub fn spawn_shadow_runtime(
 
                     for side in [ActionSide::BuyYes, ActionSide::SellYes] {
                         let result = engine.evaluate(DecisionRequest {
-                            now_ms: core_types::numeric::Timestamp::now_ms().as_ms(),
+                            now_ms,
                             reference: &reference,
                             market: &market,
                             account_ready,
