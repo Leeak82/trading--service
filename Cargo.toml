@@ -1,0 +1,47 @@
+[workspace]
+resolver = "2"
+members = [
+    "core-types",
+    "book-engine",
+    "market-binance",
+    "market-polymarket",
+    "app",
+]
+
+[workspace.package]
+version     = "0.1.0"
+edition     = "2021"
+authors     = ["trading-service"]
+license     = "UNLICENSED"
+
+[workspace.dependencies]
+tokio             = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.21", features = ["native-tls"] }
+serde             = { version = "1", features = ["derive"] }
+serde_json        = "1"
+reqwest           = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
+thiserror         = "1"
+anyhow            = "1"
+tracing           = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono            = { version = "0.4", features = ["serde"] }
+uuid              = { version = "1", features = ["v4", "serde"] }
+rust_decimal      = { version = "1", features = ["serde-with-str"] }
+bytes             = "1"
+pin-project       = "1"
+futures           = "0.3"
+tokio-stream      = "0.1"
+hmac              = "0.12"
+sha2              = "0.10"
+hex               = "0.4"
+base64            = "0.22"
+
+[profile.release]
+opt-level     = 3
+lto           = true
+codegen-units = 1
+panic         = "abort"
+
+[profile.dev]
+opt-level = 0
+debug     = true
