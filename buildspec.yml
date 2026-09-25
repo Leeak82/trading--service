@@ -1,0 +1,62 @@
+version: 0.2
+
+# CodeBuild project settings:
+#   Image        : aws/codebuild/amazonlinux-aarch64-standard:3.0
+#   Environment  : ARM_CONTAINER
+#   Compute type : BUILD_GENERAL1_SMALL
+#   Region       : ap-southeast-1
+
+env:
+  variables:
+    RUST_VERSION:      "1.98.1"
+    CARGO_HOME:        "/root/.cargo"
+    CARGO_INCREMENTAL: "0"
+    RUST_BACKTRACE:    "1"
+    CARGO_BUILD_JOBS:  "0"
+
+phases:
+  install:
+    commands:
+      - curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain ${RUST_VERSION} --profile minimal
+      - source ${CARGO_HOME}/env
+      - rustup component add rustfmt clippy
+      - uname -m
+      - rustc --version
+      - cargo --version
+
+  pre_build:
+    commands:
+      - source ${CARGO_HOME}/env
+      - echo "=== cargo fmt --check ==="
+      - cargo fmt --check
+      - echo "=== cargo test --workspace ==="
+      - cargo test --workspace
+      - echo "=== cargo clippy ==="
+      - cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+  build:
+    commands:
+      - source ${CARGO_HOME}/env
+      - echo "=== cargo build --workspace --release ==="
+      - cargo build --workspace --release
+      - ls -lh target/release/trading-service
+      - file target/release/trading-service
+
+  post_build:
+    commands:
+      - echo "Build complete."
+
+artifacts:
+  files:
+    - target/release/trading-service
+  name: trading-service-$(date +%Y%m%d-%H%M%S)
+  discard-paths: no
+
+cache:
+  paths:
+    - /root/.cargo/registry/**/*
+    - /root/.cargo/git/**/*
+    - target/release/.fingerprint/**/*
+    - target/release/deps/**/*
+    - target/release/build/**/*
+

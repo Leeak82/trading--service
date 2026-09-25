@@ -1,0 +1,15 @@
+[package]
+name    = "book-engine"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+core-types  = { path = "../core-types" }
+serde       = { workspace = true }
+serde_json  = { workspace = true }
+thiserror   = { workspace = true }
+tracing     = { workspace = true }
+
+[dev-dependencies]
+serde_json  = { workspace = true }
+

@@ -1,0 +1,25 @@
+[package]
+name    = "app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "trading-service"
+path = "src/main.rs"
+
+[dependencies]
+core-types         = { path = "../core-types" }
+book-engine        = { path = "../book-engine" }
+market-binance     = { path = "../market-binance" }
+market-polymarket  = { path = "../market-polymarket" }
+tokio              = { workspace = true }
+serde              = { workspace = true }
+serde_json         = { workspace = true }
+thiserror          = { workspace = true }
+anyhow             = { workspace = true }
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "time"] }
+
