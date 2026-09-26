@@ -26,6 +26,7 @@ pub struct Phase3Config {
     pub funder_address: Option<String>,
     pub signature_type: WalletSignatureType,
     pub clob_host: String,
+    pub execution_state_path: String,
 }
 
 #[derive(Clone)]
@@ -65,12 +66,15 @@ impl Config {
             (None, None, None, None) => (None, None, None, None),
             _ => return Err("POLYMARKET_API_KEY, POLYMARKET_API_SECRET, POLYMARKET_API_PASSPHRASE, and POLYMARKET_SIGNER_ADDRESS must all be set or all absent".to_string()),
         };
+        let binance_symbol = binance_symbol.unwrap();
+        let polymarket_market_id = polymarket_market_id.unwrap();
+        let polymarket_token_id = polymarket_token_id.unwrap();
         let phase2 = Phase2Config::from_env()?;
         let phase3 = Phase3Config::from_env()?;
         Ok(Self {
-            binance_symbol: binance_symbol.unwrap(),
-            polymarket_market_id: polymarket_market_id.unwrap(),
-            polymarket_token_id: polymarket_token_id.unwrap(),
+            binance_symbol,
+            polymarket_market_id,
+            polymarket_token_id,
             polymarket_api_key,
             polymarket_api_secret,
             polymarket_api_passphrase,
@@ -225,6 +229,7 @@ impl Default for Phase3Config {
             funder_address: None,
             signature_type: WalletSignatureType::Eoa,
             clob_host: market_polymarket::SdkExecutionConfig::default_host(),
+            execution_state_path: ".state/phase4-execution.json".to_string(),
         }
     }
 }
@@ -245,6 +250,11 @@ impl Phase3Config {
             .parse::<WalletSignatureType>()?;
         cfg.clob_host = env::var("POLYMARKET_CLOB_HOST")
             .unwrap_or_else(|_| market_polymarket::SdkExecutionConfig::default_host());
+        cfg.execution_state_path = env::var("PHASE4_EXECUTION_STATE_PATH")
+            .unwrap_or_else(|_| cfg.execution_state_path.clone());
+        if cfg.execution_state_path.trim().is_empty() {
+            return Err("PHASE4_EXECUTION_STATE_PATH must not be empty".to_string());
+        }
         let loss = env_price(
             "PHASE3_MAX_DAILY_LOSS",
             Price::from_f64(cfg.max_daily_loss.raw() as f64 / 1_000_000_000_f64),
@@ -255,7 +265,7 @@ impl Phase3Config {
         cfg.max_daily_loss = Value::from_raw(i128::from(loss.raw()));
         if cfg.live_execution_enabled {
             return Err(
-                "PHASE3_LIVE_EXECUTION_ENABLED cannot be true until the verified wallet signer and order transport are implemented"
+                "PHASE3_LIVE_EXECUTION_ENABLED must remain false; this build is shadow/read-only"
                     .to_string(),
             );
         }

@@ -1,8 +1,14 @@
+pub mod coordinator;
 pub mod gate;
 pub mod ledger;
 pub mod orders;
 pub mod value;
 
+pub use coordinator::{
+    AuthoritativeOrderState, AuthoritativeOrderUpdate, CancelState, CoordinatorError,
+    ExecutionCoordinator, FillDisposition, OrderRecord, ReconciliationCheckpoint,
+    ReconciliationState, RegistryStatus, SubmissionState,
+};
 pub use gate::{
     evaluate_execution_gate, ExecutionGateDecision, ExecutionGateReason, ExecutionPrerequisites,
 };

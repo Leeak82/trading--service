@@ -9,7 +9,8 @@ use polymarket_client_sdk_v2::{
     auth::{state::Authenticated, Credentials, Normal, Signer, Uuid},
     clob::{
         types::{
-            request::BalanceAllowanceRequest, AssetType, OrderType, Side as ClobSide, SignatureType,
+            request::BalanceAllowanceRequest, AssetType, OrderType, Side as ClobSide,
+            SignatureType, SignedOrder,
         },
         Client, Config as ClobConfig,
     },
@@ -17,6 +18,7 @@ use polymarket_client_sdk_v2::{
     types::{Address, Decimal, U256},
     POLYGON,
 };
+use sha2::{Digest, Sha256};
 use std::str::FromStr;
 
 const DEFAULT_CLOB_HOST: &str = "https://clob.polymarket.com";
@@ -79,8 +81,10 @@ pub struct ExecutionPreflight {
     pub account_address: String,
     pub collateral_balance: String,
     pub collateral_allowance_present: bool,
+    pub collateral_allowance: Option<String>,
     pub conditional_balance: String,
     pub conditional_allowance_present: bool,
+    pub conditional_allowance: Option<String>,
     pub closed_only: bool,
 }
 
@@ -96,6 +100,43 @@ impl ExecutionPreflight {
             && self.conditional_allowance_present
             && !self.closed_only
     }
+
+    pub fn balance_sufficient_for(&self, intent: &OrderIntent) -> bool {
+        let required = match intent.side {
+            Side::Bid => match decimal_from_price(intent.price)
+                .and_then(|price| decimal_from_qty(intent.qty).map(|qty| price * qty))
+            {
+                Ok(value) => value,
+                Err(_) => return false,
+            },
+            Side::Ask => match decimal_from_qty(intent.qty) {
+                Ok(value) => value,
+                Err(_) => return false,
+            },
+        };
+        let available = match intent.side {
+            Side::Bid => &self.collateral_balance,
+            Side::Ask => &self.conditional_balance,
+        };
+        Decimal::from_str(available)
+            .map(|balance| balance >= required)
+            .unwrap_or(false)
+    }
+
+    pub fn allowance_sufficient_for(&self, intent: &OrderIntent) -> bool {
+        let required = match required_amount(intent) {
+            Ok(value) => value,
+            Err(_) => return false,
+        };
+        let allowance = match intent.side {
+            Side::Bid => self.collateral_allowance.as_deref(),
+            Side::Ask => self.conditional_allowance.as_deref(),
+        };
+        allowance
+            .and_then(|value| Decimal::from_str(value).ok())
+            .map(|value| value >= required)
+            .unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +146,11 @@ pub struct ExecutionReceipt {
     pub success: bool,
     pub error_message: Option<String>,
     pub trade_ids: Vec<String>,
+}
+
+pub struct PreparedOrder {
+    signed: SignedOrder,
+    pub fingerprint: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +234,10 @@ impl PolymarketSdkExecution {
         self.account_address.to_checksum(None)
     }
 
+    pub fn signer_address(&self) -> String {
+        self.signer.address().to_checksum(None)
+    }
+
     pub async fn preflight(&self, token_id: &TokenId) -> Result<ExecutionPreflight, BotError> {
         let token = parse_token_id(token_id)?;
         let collateral = self
@@ -216,26 +266,28 @@ impl PolymarketSdkExecution {
             .map_err(|e| BotError::Http(format!("closed-only status: {e}")))?
             .closed_only;
 
+        let collateral_allowance = max_allowance(collateral.allowances.values());
+        let conditional_allowance = max_allowance(conditional.allowances.values());
         Ok(ExecutionPreflight {
             account_address: self.account_address(),
             collateral_balance: collateral.balance.to_string(),
-            collateral_allowance_present: collateral
-                .allowances
-                .values()
-                .any(|value| decimal_is_positive(value)),
+            collateral_allowance_present: collateral_allowance
+                .as_deref()
+                .is_some_and(decimal_is_positive),
+            collateral_allowance,
             conditional_balance: conditional.balance.to_string(),
-            conditional_allowance_present: conditional
-                .allowances
-                .values()
-                .any(|value| decimal_is_positive(value)),
+            conditional_allowance_present: conditional_allowance
+                .as_deref()
+                .is_some_and(decimal_is_positive),
+            conditional_allowance,
             closed_only,
         })
     }
 
-    pub async fn submit_limit_order(
+    pub async fn prepare_limit_order(
         &self,
         intent: &OrderIntent,
-    ) -> Result<ExecutionReceipt, BotError> {
+    ) -> Result<PreparedOrder, BotError> {
         intent
             .validate()
             .map_err(|e| BotError::Internal(format!("invalid order intent: {e}")))?;
@@ -274,10 +326,33 @@ impl PolymarketSdkExecution {
             builder = builder.expiration(expiration);
         }
 
-        let response = builder
-            .build_sign_and_post(&self.signer)
+        let signable = builder
+            .build()
             .await
-            .map_err(|e| BotError::Http(format!("post order: {e}")))?;
+            .map_err(|e| BotError::Http(format!("build order: {e}")))?;
+        let signed = self
+            .client
+            .sign(&self.signer, signable)
+            .await
+            .map_err(|e| BotError::AuthFailed(format!("sign order: {e}")))?;
+        let encoded = serde_json::to_vec(&signed)
+            .map_err(|e| BotError::Json(format!("serialize signed order identity: {e}")))?;
+        let fingerprint = hex::encode(Sha256::digest(encoded));
+        Ok(PreparedOrder {
+            signed,
+            fingerprint,
+        })
+    }
+
+    pub async fn submit_prepared_order(
+        &self,
+        prepared: PreparedOrder,
+    ) -> Result<ExecutionReceipt, BotError> {
+        let response = self
+            .client
+            .post_order(prepared.signed)
+            .await
+            .map_err(|e| BotError::Http(format!("post signed order once: {e}")))?;
 
         Ok(ExecutionReceipt {
             order_id: response.order_id,
@@ -286,6 +361,14 @@ impl PolymarketSdkExecution {
             error_message: response.error_msg,
             trade_ids: response.trade_ids,
         })
+    }
+
+    pub async fn submit_limit_order(
+        &self,
+        intent: &OrderIntent,
+    ) -> Result<ExecutionReceipt, BotError> {
+        let prepared = self.prepare_limit_order(intent).await?;
+        self.submit_prepared_order(prepared).await
     }
 
     pub async fn cancel_order(&self, order_id: &str) -> Result<CancelReceipt, BotError> {
@@ -337,6 +420,26 @@ fn decimal_from_price(value: Price) -> Result<Decimal, BotError> {
 
 fn decimal_from_qty(value: Qty) -> Result<Decimal, BotError> {
     decimal_from_fixed(value.to_string(), "quantity")
+}
+
+fn required_amount(intent: &OrderIntent) -> Result<Decimal, BotError> {
+    match intent.side {
+        Side::Bid => Ok(decimal_from_price(intent.price)? * decimal_from_qty(intent.qty)?),
+        Side::Ask => decimal_from_qty(intent.qty),
+    }
+}
+
+fn max_allowance<'a>(values: impl Iterator<Item = &'a String>) -> Option<String> {
+    let mut maximum: Option<Decimal> = None;
+    for value in values {
+        let Ok(parsed) = Decimal::from_str(value) else {
+            continue;
+        };
+        if maximum.as_ref().is_none_or(|current| parsed > *current) {
+            maximum = Some(parsed);
+        }
+    }
+    maximum.map(|value| value.to_string())
 }
 
 fn decimal_from_fixed(value: String, label: &str) -> Result<Decimal, BotError> {
@@ -402,8 +505,10 @@ mod tests {
             account_address: "0x1".to_string(),
             collateral_balance: "10".to_string(),
             collateral_allowance_present: true,
+            collateral_allowance: Some("10".to_string()),
             conditional_balance: "5".to_string(),
             conditional_allowance_present: true,
+            conditional_allowance: Some("5".to_string()),
             closed_only: false,
         };
         assert!(preflight.buy_ready());

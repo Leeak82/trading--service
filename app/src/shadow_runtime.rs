@@ -1,9 +1,15 @@
 use crate::{
     config::{Phase2Config, Phase3Config},
+    execution_runtime::{ExecutionRuntime, ExecutionSignals},
     orchestrator::Orchestrator,
 };
-use core_types::order::{MarketId, TokenId};
-use execution_engine::{LedgerStatus, PortfolioSnapshot};
+use core_types::{
+    numeric::Timestamp,
+    order::{MarketId, Side, TokenId},
+};
+use execution_engine::{
+    LedgerStatus, LiquidityIntent, OrderIntent, PortfolioSnapshot, TimeInForce,
+};
 use intelligence_engine::{
     ActionSide, DecisionEngine, DecisionRequest, PolymarketState, ReferenceTracker,
     ReturnLinearModel, RiskDecision, ShadowRecorder,
@@ -29,6 +35,7 @@ pub fn spawn_shadow_runtime(
     runtime_cfg: ShadowRuntimeConfig,
     orchestrator: &Orchestrator,
     accounting_rx: Option<tokio::sync::watch::Receiver<PortfolioSnapshot>>,
+    execution_runtime: Arc<ExecutionRuntime>,
     shutdown: Arc<Notify>,
 ) -> JoinHandle<()> {
     let ShadowRuntimeConfig {
@@ -165,6 +172,59 @@ pub fn spawn_shadow_runtime(
                             economics = ?economics,
                             "phase2 shadow decision"
                         );
+                        if matches!(result.risk, RiskDecision::Allowed) {
+                            if let Some(costs) = result.costs {
+                                let (order_side, side_label) = match side {
+                                    ActionSide::BuyYes => (Side::Bid, "buy"),
+                                    ActionSide::SellYes => (Side::Ask, "sell"),
+                                };
+                                let intent = OrderIntent {
+                                    client_order_id: format!(
+                                        "decision-{now_ms}-{side_label}-{}-{}",
+                                        binance_book.last_update_id,
+                                        market.book.last_update_id
+                                    ),
+                                    market_id: MarketId::new(market_id.clone()),
+                                    token_id: TokenId::new(token_id.clone()),
+                                    side: order_side,
+                                    price: costs.execution.worst_price,
+                                    qty: cfg.shadow_qty,
+                                    liquidity: LiquidityIntent::Taker,
+                                    time_in_force: TimeInForce::FillOrKill,
+                                    created_at: Timestamp(now_ms),
+                                    expires_at: None,
+                                };
+                                let book_fresh = reference.timestamp.as_ms() <= now_ms
+                                    && market.timestamp.as_ms() <= now_ms
+                                    && reference.age_ms(now_ms) <= cfg.risk.max_reference_age_ms
+                                    && market.age_ms(now_ms) <= cfg.risk.max_market_age_ms;
+                                let attempt = execution_runtime
+                                    .consider_decision(
+                                        intent,
+                                        ExecutionSignals {
+                                            account_ready,
+                                            ledger_ready: accounting_ready,
+                                            daily_pnl_known: accounting.daily_pnl_known,
+                                            daily_loss_limit_reached,
+                                            market_feed_healthy: market.feed_status.is_usable(),
+                                            reference_feed_healthy: reference.feed_status.is_usable(),
+                                            book_valid: market.book_valid && reference.book_valid,
+                                            book_fresh,
+                                            risk_accepted: true,
+                                            accounting_fill_epoch: accounting.fills_applied,
+                                            reference_book_update_id: binance_book.last_update_id,
+                                            market_book_update_id: market.book.last_update_id,
+                                        },
+                                    )
+                                    .await;
+                                debug!(
+                                    side = ?side,
+                                    execution_attempt = ?attempt,
+                                    "[phase4-execution] allowed decision reached execution gate"
+                                );
+                            }
+                        }
+
                         recorder.push(result.shadow);
 
                         if recorder.len() % 100 == 0 {

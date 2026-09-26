@@ -2756,6 +2756,7 @@ dependencies = [
  "core-types",
  "execution-engine",
  "futures",
+ "hex",
  "hmac",
  "polymarket_client_sdk_v2",
  "reqwest 0.12.28",

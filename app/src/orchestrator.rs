@@ -1,5 +1,6 @@
 use crate::config::Config;
 use core_types::{book::BookSnapshot, feed::FeedHealth, numeric::Price, order::FillEvent};
+use execution_engine::ExecutionCoordinator;
 use market_binance::feed::BinanceFeed;
 use market_polymarket::{
     feed::PolymarketFeed,
@@ -7,7 +8,7 @@ use market_polymarket::{
 };
 use std::sync::Arc;
 use tokio::{
-    sync::{mpsc, watch, Notify},
+    sync::{mpsc, watch, Mutex, Notify},
     task::JoinHandle,
 };
 use tracing::{info, warn};
@@ -21,6 +22,7 @@ pub struct Orchestrator {
     pub poly_fill_rx: Option<mpsc::Receiver<FillEvent>>,
     pub poly_user_health_rx: Option<watch::Receiver<FeedHealth>>,
     pub poly_account_state_rx: Option<watch::Receiver<AccountState>>,
+    pub execution_coordinator: Arc<Mutex<ExecutionCoordinator>>,
     binance_shutdown: Arc<Notify>,
     poly_shutdown: Arc<Notify>,
     poly_user_shutdown: Option<Arc<Notify>>,
@@ -28,7 +30,11 @@ pub struct Orchestrator {
 }
 
 impl Orchestrator {
-    pub async fn start(cfg: &Config) -> Self {
+    pub async fn start(cfg: &Config) -> Result<Self, String> {
+        let execution_coordinator = Arc::new(Mutex::new(
+            ExecutionCoordinator::load(&cfg.phase3.execution_state_path)
+                .map_err(|e| format!("load Phase 4 execution state: {e}"))?,
+        ));
         info!("[orchestrator] starting feeds");
         let (binance_feed, binance_handle) = BinanceFeed::new(&cfg.binance_symbol);
         let binance_book_rx = binance_handle.book_rx.clone();
@@ -66,7 +72,11 @@ impl Orchestrator {
                 signer_address: cfg.polymarket_signer_address.clone().unwrap(),
             };
             let (user_feed, fill_rx, health_rx, account_state_rx, shutdown) =
-                PolymarketUserFeed::new(creds, &cfg.polymarket_market_id);
+                PolymarketUserFeed::new_with_coordinator(
+                    creds,
+                    &cfg.polymarket_market_id,
+                    Arc::clone(&execution_coordinator),
+                );
             let sd2 = Arc::clone(&shutdown);
             let task = tokio::spawn(async move { user_feed.run().await });
             info!("[orchestrator] Polymarket user feed started");
@@ -87,7 +97,7 @@ impl Orchestrator {
             tasks.push(t);
         }
 
-        Self {
+        Ok(Self {
             binance_book_rx,
             binance_health_rx,
             poly_book_rx,
@@ -96,11 +106,12 @@ impl Orchestrator {
             poly_fill_rx,
             poly_user_health_rx,
             poly_account_state_rx,
+            execution_coordinator,
             binance_shutdown,
             poly_shutdown,
             poly_user_shutdown,
             tasks,
-        }
+        })
     }
     pub fn take_poly_fill_rx(&mut self) -> Option<mpsc::Receiver<FillEvent>> {
         self.poly_fill_rx.take()

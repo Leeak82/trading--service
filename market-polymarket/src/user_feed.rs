@@ -9,6 +9,10 @@ use core_types::{
     numeric::Timestamp,
     order::{FillEvent, MarketId, TokenId},
 };
+use execution_engine::{
+    AuthoritativeOrderState, AuthoritativeOrderUpdate, ExecutionCoordinator, FillDisposition,
+    ReconciliationCheckpoint, RegistryStatus,
+};
 use futures::{SinkExt, StreamExt};
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
@@ -30,7 +34,8 @@ const BACKOFF_BASE_MS: u64 = 500;
 const BACKOFF_MAX_MS: u64 = 30_000;
 const BACKOFF_MULTIPLIER: u64 = 2;
 const FILL_CHANNEL_CAPACITY: usize = 256;
-const RECONCILE_LOOKBACK_SECS: u64 = 300;
+const MAX_RECONCILE_PAGES: usize = 1_024;
+const TERMINAL_CURSOR: &str = "LTE=";
 const HEARTBEAT_INTERVAL_SECS: u64 = 10;
 const HEARTBEAT_TIMEOUT_MS: u64 = 30_000;
 const MAX_SEEN_TRADE_IDS: usize = 4_096;
@@ -70,6 +75,7 @@ pub struct PolymarketUserFeed {
     health_tx: watch::Sender<FeedHealth>,
     account_state_tx: watch::Sender<AccountState>,
     seen_trade_ids: Mutex<(HashSet<String>, VecDeque<String>)>,
+    coordinator: Arc<Mutex<ExecutionCoordinator>>,
     shutdown: Arc<Notify>,
 }
 
@@ -77,6 +83,24 @@ impl PolymarketUserFeed {
     pub fn new(
         creds: PolymarketCredentials,
         market_id: impl Into<String>,
+    ) -> (
+        Self,
+        mpsc::Receiver<FillEvent>,
+        watch::Receiver<FeedHealth>,
+        watch::Receiver<AccountState>,
+        Arc<Notify>,
+    ) {
+        Self::new_with_coordinator(
+            creds,
+            market_id,
+            Arc::new(Mutex::new(ExecutionCoordinator::new())),
+        )
+    }
+
+    pub fn new_with_coordinator(
+        creds: PolymarketCredentials,
+        market_id: impl Into<String>,
+        coordinator: Arc<Mutex<ExecutionCoordinator>>,
     ) -> (
         Self,
         mpsc::Receiver<FillEvent>,
@@ -96,6 +120,7 @@ impl PolymarketUserFeed {
             health_tx,
             account_state_tx,
             seen_trade_ids: Mutex::new((HashSet::new(), VecDeque::new())),
+            coordinator,
             shutdown: Arc::clone(&shutdown),
         };
         (feed, fill_rx, health_rx, account_state_rx, shutdown)
@@ -218,42 +243,171 @@ impl PolymarketUserFeed {
     }
 
     async fn reconcile_after_connect(&self) -> Result<(), BotError> {
-        info!("[polymarket-user] reconciling account state");
+        let started = Timestamp::now_ms();
+        info!(
+            reconciled_from_secs = 0_u64,
+            "[polymarket-user] authoritative reconciliation started"
+        );
+        {
+            let mut coordinator = self.coordinator.lock().await;
+            coordinator
+                .begin_reconciliation()
+                .map_err(|e| BotError::Internal(format!("begin reconciliation: {e}")))?;
+        }
 
-        let orders_resp = self
-            .authenticated_get("/data/orders", &[("market", self.market_id.clone())])
+        let order_values = self
+            .authenticated_get_all("/data/orders", vec![("market", self.market_id.clone())])
             .await?;
-        let orders_value: serde_json::Value = orders_resp
-            .json()
-            .await
-            .map_err(|e| BotError::Json(e.to_string()))?;
-        let open_order_count = collection_len(&orders_value);
-        info!("[polymarket-user] reconcile: {open_order_count} open orders");
+        let mut open_order_ids = HashSet::new();
+        let mut reconciliation_errors = Vec::new();
+        for value in order_values {
+            let event: OrderEvent =
+                serde_json::from_value(value).map_err(|e| BotError::MalformedMessage {
+                    reason: format!("order reconciliation payload: {e}"),
+                })?;
+            open_order_ids.insert(event.id.clone());
+            if let Err(error) = self.apply_order_event(&event).await {
+                reconciliation_errors.push(error.to_string());
+            }
+        }
+        info!(
+            open_orders = open_order_ids.len(),
+            "[polymarket-user] open-order snapshot reconciled"
+        );
 
-        let now_secs = Timestamp::now_ms().as_ms() / 1_000;
-        let since = now_secs.saturating_sub(RECONCILE_LOOKBACK_SECS);
-        let trades_resp = self
-            .authenticated_get(
+        let missing_known_orders: Vec<String> = {
+            let coordinator = self.coordinator.lock().await;
+            coordinator
+                .unresolved_orders()
+                .filter_map(|record| record.venue_order_id.clone())
+                .filter(|venue_id| !open_order_ids.contains(venue_id))
+                .collect()
+        };
+        for venue_id in missing_known_orders {
+            let path = format!("/data/order/{venue_id}");
+            match self.authenticated_get(&path, &[]).await {
+                Ok(response) => {
+                    let value: serde_json::Value = response
+                        .json()
+                        .await
+                        .map_err(|e| BotError::Json(e.to_string()))?;
+                    match serde_json::from_value::<OrderEvent>(value) {
+                        Ok(event) => {
+                            if let Err(error) = self.apply_order_event(&event).await {
+                                reconciliation_errors.push(error.to_string());
+                            }
+                        }
+                        Err(error) => reconciliation_errors.push(format!(
+                            "known order {venue_id} returned an unreadable authoritative payload: {error}"
+                        )),
+                    }
+                }
+                Err(error) => reconciliation_errors.push(format!(
+                    "known order {venue_id} could not be authoritatively resolved: {error}"
+                )),
+            }
+        }
+
+        let trade_values = self
+            .authenticated_get_all(
                 "/data/trades",
-                &[
+                vec![
                     ("market", self.market_id.clone()),
-                    ("after", since.to_string()),
+                    ("after", "0".to_string()),
                 ],
             )
             .await?;
-        let trades_value: serde_json::Value = trades_resp
-            .json()
-            .await
-            .map_err(|e| BotError::Json(e.to_string()))?;
-        let raw_fills = parse_trade_collection(trades_value)?;
-        info!(
-            "[polymarket-user] reconcile: {} recent trades",
-            raw_fills.len()
-        );
-        for wire in raw_fills {
-            self.emit_fill(wire).await?;
+        let mut latest_trade_secs = 0_u64;
+        let mut latest_trade_ids = Vec::new();
+        let mut trade_count = 0_usize;
+        for value in trade_values {
+            let wire: FillEventWire =
+                serde_json::from_value(value).map_err(|e| BotError::MalformedMessage {
+                    reason: format!("trade reconciliation payload: {e}"),
+                })?;
+            let trade_secs = event_timestamp(&wire).as_ms() / 1_000;
+            if trade_secs > latest_trade_secs {
+                latest_trade_secs = trade_secs;
+                latest_trade_ids.clear();
+                latest_trade_ids.push(wire.id.clone());
+            } else if trade_secs == latest_trade_secs {
+                latest_trade_ids.push(wire.id.clone());
+            }
+            trade_count += 1;
+            if let Err(error) = self.emit_fill(wire).await {
+                reconciliation_errors.push(error.to_string());
+            }
         }
+        info!(
+            authoritative_trades = trade_count,
+            "[polymarket-user] full paginated trade reconciliation scanned"
+        );
+
+        {
+            let mut coordinator = self.coordinator.lock().await;
+            if coordinator.status() == RegistryStatus::Uncertain
+                && !reconciliation_errors.is_empty()
+            {
+                return Err(BotError::Internal(format!(
+                    "authoritative reconciliation incomplete: {}",
+                    reconciliation_errors.join(" | ")
+                )));
+            }
+            coordinator
+                .complete_reconciliation(ReconciliationCheckpoint {
+                    reconciled_at: Timestamp::now_ms(),
+                    trade_after_secs: 0,
+                    boundary_trade_ids: latest_trade_ids,
+                })
+                .map_err(|e| BotError::Internal(format!("complete reconciliation: {e}")))?;
+        }
+
+        info!(
+            elapsed_ms = Timestamp::now_ms().as_ms().saturating_sub(started.as_ms()),
+            "[polymarket-user] authoritative reconciliation complete"
+        );
         Ok(())
+    }
+
+    async fn authenticated_get_all(
+        &self,
+        path: &str,
+        base_query: Vec<(&str, String)>,
+    ) -> Result<Vec<serde_json::Value>, BotError> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for page_index in 0..MAX_RECONCILE_PAGES {
+            let mut query = base_query.clone();
+            if let Some(value) = &cursor {
+                query.push(("next_cursor", value.clone()));
+            }
+            let response = self.authenticated_get(path, &query).await?;
+            let value: serde_json::Value = response
+                .json()
+                .await
+                .map_err(|e| BotError::Json(e.to_string()))?;
+            let page = parse_collection_page(value)?;
+            all.extend(page.items);
+            match page.next_cursor {
+                Some(next) if next != TERMINAL_CURSOR && !next.is_empty() => {
+                    if cursor.as_ref() == Some(&next) {
+                        return Err(BotError::Internal(format!(
+                            "{path} repeated reconciliation cursor"
+                        )));
+                    }
+                    cursor = Some(next);
+                }
+                _ => return Ok(all),
+            }
+            if page_index + 1 == MAX_RECONCILE_PAGES {
+                return Err(BotError::Internal(format!(
+                    "{path} exceeded reconciliation page safety bound"
+                )));
+            }
+        }
+        Err(BotError::Internal(format!(
+            "{path} reconciliation pagination did not terminate"
+        )))
     }
     async fn authenticated_get(
         &self,
@@ -329,10 +483,15 @@ impl PolymarketUserFeed {
                         reason: e.to_string(),
                     })?;
                 if event.market == self.market_id {
-                    info!(
-                        "[polymarket-user] order {} status={}",
-                        event.id, event.status
-                    );
+                    if let Err(error) = self.apply_order_event(&event).await {
+                        self.set_account_state(AccountState::Uncertain);
+                        warn!(
+                            venue_order_id = %event.id,
+                            status = %event.status,
+                            error = %error,
+                            "[polymarket-user] authoritative order update left account UNCERTAIN"
+                        );
+                    }
                 }
             }
             "trade" => {
@@ -349,6 +508,21 @@ impl PolymarketUserFeed {
         Ok(())
     }
 
+    async fn apply_order_event(&self, event: &OrderEvent) -> Result<(), BotError> {
+        let matched = crate::wire::parse_qty(&event.size_matched)?;
+        let state = authoritative_order_state(&event.status, matched, &event.original_size)?;
+        let update = AuthoritativeOrderUpdate {
+            venue_order_id: event.id.clone(),
+            state,
+            cumulative_matched_qty: matched,
+            observed_at: optional_wire_timestamp(event.timestamp.as_deref()),
+        };
+        let mut coordinator = self.coordinator.lock().await;
+        coordinator
+            .apply_authoritative_order_update(update)
+            .map_err(|e| BotError::Internal(format!("authoritative order reconciliation: {e}")))
+    }
+
     async fn emit_fill(&self, event: FillEventWire) -> Result<(), BotError> {
         let mut seen = self.seen_trade_ids.lock().await;
         if seen.0.contains(&event.id) {
@@ -363,6 +537,46 @@ impl PolymarketUserFeed {
             }
         }
         drop(seen);
+
+        let coordinator_result = {
+            let mut coordinator = self.coordinator.lock().await;
+            if coordinator.order_by_venue_id(&fill.order_id).is_some() {
+                Some(coordinator.apply_authoritative_fill(&fill))
+            } else {
+                None
+            }
+        };
+        match coordinator_result {
+            Some(Ok(FillDisposition::Duplicate)) => return Ok(()),
+            Some(Ok(FillDisposition::Applied {
+                ref local_intent_id,
+            })) => {
+                info!(
+                    fill_id = %fill.fill_id,
+                    venue_order_id = %fill.order_id,
+                    local_intent_id = %local_intent_id,
+                    matched_qty = %fill.qty,
+                    "[polymarket-user] authoritative fill applied to managed order"
+                );
+            }
+            Some(Err(error)) => {
+                self.set_account_state(AccountState::Uncertain);
+                warn!(
+                    fill_id = %fill.fill_id,
+                    venue_order_id = %fill.order_id,
+                    error = %error,
+                    "[polymarket-user] managed-order fill updated accounting but lifecycle reconciliation is UNCERTAIN"
+                );
+            }
+            None => {
+                debug!(
+                    fill_id = %fill.fill_id,
+                    venue_order_id = %fill.order_id,
+                    "[polymarket-user] authoritative account fill is not tied to a managed order"
+                );
+            }
+        }
+
         self.fill_tx
             .send(fill)
             .await
@@ -463,38 +677,72 @@ impl PolymarketUserFeed {
     }
 }
 
-fn collection_len(value: &serde_json::Value) -> usize {
-    value
-        .as_array()
-        .map(Vec::len)
-        .or_else(|| {
-            value
-                .get("items")
-                .and_then(serde_json::Value::as_array)
-                .map(Vec::len)
-        })
-        .unwrap_or(0)
+struct CollectionPage {
+    items: Vec<serde_json::Value>,
+    next_cursor: Option<String>,
 }
 
-fn parse_trade_collection(value: serde_json::Value) -> Result<Vec<FillEventWire>, BotError> {
-    let values = if let Some(items) = value.as_array() {
-        items.clone()
-    } else if let Some(items) = value.get("items").and_then(serde_json::Value::as_array) {
-        items.clone()
-    } else {
-        return Err(BotError::MalformedMessage {
-            reason: "trade reconciliation response was neither an array nor an items collection"
-                .to_string(),
+fn parse_collection_page(value: serde_json::Value) -> Result<CollectionPage, BotError> {
+    if let Some(items) = value.as_array() {
+        return Ok(CollectionPage {
+            items: items.clone(),
+            next_cursor: None,
         });
-    };
-    values
-        .into_iter()
-        .map(|value| {
-            serde_json::from_value(value).map_err(|e| BotError::MalformedMessage {
-                reason: e.to_string(),
-            })
+    }
+    for key in ["data", "items"] {
+        if let Some(items) = value.get(key).and_then(serde_json::Value::as_array) {
+            return Ok(CollectionPage {
+                items: items.clone(),
+                next_cursor: value
+                    .get("next_cursor")
+                    .or_else(|| value.get("nextCursor"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(ToString::to_string),
+            });
+        }
+    }
+    Err(BotError::MalformedMessage {
+        reason: "reconciliation response was not an array or paginated collection".to_string(),
+    })
+}
+
+fn authoritative_order_state(
+    status: &str,
+    matched: core_types::numeric::Qty,
+    original_size: &str,
+) -> Result<AuthoritativeOrderState, BotError> {
+    let original = crate::wire::parse_qty(original_size)?;
+    let normalized = status.trim().to_ascii_uppercase();
+    Ok(match normalized.as_str() {
+        "PENDING" => AuthoritativeOrderState::Pending,
+        "LIVE" | "OPEN" if matched.raw() == 0 => AuthoritativeOrderState::Open,
+        "LIVE" | "OPEN" if matched.raw() > 0 && matched.raw() < original.raw() => {
+            AuthoritativeOrderState::PartiallyFilled
+        }
+        "PARTIALLY_FILLED" | "PARTIALLYFILLED"
+            if matched.raw() > 0 && matched.raw() < original.raw() =>
+        {
+            AuthoritativeOrderState::PartiallyFilled
+        }
+        "MATCHED" | "FILLED" => AuthoritativeOrderState::Filled,
+        "CANCELLED" | "CANCELED" => AuthoritativeOrderState::Cancelled,
+        "REJECTED" => AuthoritativeOrderState::Rejected,
+        "EXPIRED" => AuthoritativeOrderState::Expired,
+        other => AuthoritativeOrderState::Unknown(other.to_string()),
+    })
+}
+
+fn optional_wire_timestamp(value: Option<&str>) -> Timestamp {
+    value
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .map(|raw| {
+            if raw < 10_000_000_000 {
+                Timestamp(raw.saturating_mul(1_000))
+            } else {
+                Timestamp(raw)
+            }
         })
-        .collect()
+        .unwrap_or_else(Timestamp::now_ms)
 }
 
 fn event_timestamp(event: &FillEventWire) -> Timestamp {
@@ -516,20 +764,6 @@ fn event_timestamp(event: &FillEventWire) -> Timestamp {
     }
     Timestamp::now_ms()
 }
-#[cfg(test)]
-use core_types::order::OrderState;
-
-#[cfg(test)]
-fn parse_order_state(status: &str) -> OrderState {
-    match status.to_uppercase().as_str() {
-        "LIVE" | "OPEN" => OrderState::Open,
-        "MATCHED" => OrderState::Filled,
-        "CANCELLED" | "CANCELED" => OrderState::Cancelled,
-        "EXPIRED" => OrderState::Expired,
-        _ => OrderState::Pending,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,12 +803,20 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_order_state() {
-        assert_eq!(parse_order_state("LIVE"), OrderState::Open);
-        assert_eq!(parse_order_state("MATCHED"), OrderState::Filled);
-        assert_eq!(parse_order_state("CANCELLED"), OrderState::Cancelled);
-        assert_eq!(parse_order_state("EXPIRED"), OrderState::Expired);
-        assert_eq!(parse_order_state("unknown"), OrderState::Pending);
+    fn unknown_order_status_is_not_treated_as_pending_or_open() {
+        let state =
+            authoritative_order_state("mystery", core_types::numeric::Qty::ZERO, "2").unwrap();
+        assert_eq!(
+            state,
+            AuthoritativeOrderState::Unknown("MYSTERY".to_string())
+        );
+    }
+
+    #[test]
+    fn live_order_with_matched_quantity_is_partial() {
+        let state = authoritative_order_state("LIVE", core_types::numeric::Qty::from_f64(0.5), "2")
+            .unwrap();
+        assert_eq!(state, AuthoritativeOrderState::PartiallyFilled);
     }
 
     #[test]
@@ -650,22 +892,20 @@ mod tests {
     }
 
     #[test]
-    fn test_trade_collection_supports_items_wrapper() {
-        let value = serde_json::json!({
-            "items": [{
-                "id": "trade-1",
-                "taker_order_id": "order-1",
-                "market": "0xabc",
-                "asset_id": "token123",
-                "side": "BUY",
-                "price": "0.65",
-                "size": "1",
-                "status": "MATCHED",
-                "trader_side": "TAKER",
-                "maker_orders": []
-            }]
-        });
-        let trades = parse_trade_collection(value).unwrap();
-        assert_eq!(trades.len(), 1);
+    fn paginated_collection_preserves_cursor() {
+        let page = parse_collection_page(serde_json::json!({
+            "data": [{"id": "trade-1"}],
+            "next_cursor": "cursor-2"
+        }))
+        .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.next_cursor.as_deref(), Some("cursor-2"));
+    }
+
+    #[test]
+    fn array_collection_is_terminal() {
+        let page = parse_collection_page(serde_json::json!([{"id": "trade-1"}])).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert!(page.next_cursor.is_none());
     }
 }

@@ -1,10 +1,12 @@
 mod accounting_runtime;
 mod config;
+mod execution_runtime;
 mod orchestrator;
 mod shadow_runtime;
 
 use config::Config;
 use core_types::order::TokenId;
+use execution_runtime::ExecutionRuntime;
 use orchestrator::Orchestrator;
 use std::{sync::Arc, time::Duration};
 use tokio::{
@@ -56,7 +58,13 @@ async fn main() {
     let mut sigterm = signal(SignalKind::terminate()).expect("SIGTERM handler");
     let mut sigint = signal(SignalKind::interrupt()).expect("SIGINT handler");
 
-    let mut orchestrator = Orchestrator::start(&cfg).await;
+    let mut orchestrator = match Orchestrator::start(&cfg).await {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("[fatal] Phase 4 recovery initialization failed: {error}");
+            std::process::exit(1);
+        }
+    };
     let accounting_shutdown = Arc::new(Notify::new());
     let accounting_runtime = orchestrator.take_poly_fill_rx().map(|fill_rx| {
         accounting_runtime::spawn_accounting_runtime(fill_rx, Arc::clone(&accounting_shutdown))
@@ -66,7 +74,7 @@ async fn main() {
         .map(|runtime| runtime.snapshot_rx.clone());
 
     let mut accounting_address = cfg.accounting_address_hint();
-    let _execution_client = if let Some(sdk_cfg) = cfg.sdk_execution_config() {
+    let execution_client = if let Some(sdk_cfg) = cfg.sdk_execution_config() {
         match market_polymarket::PolymarketSdkExecution::connect(sdk_cfg).await {
             Ok(client) => {
                 accounting_address = Some(client.account_address());
@@ -83,7 +91,7 @@ async fn main() {
                     ),
                     Err(error) => warn!("[phase3-execution] preflight unavailable: {error}"),
                 }
-                Some(client)
+                Some(Arc::new(client))
             }
             Err(error) => {
                 warn!("[phase3-execution] signer/auth validation unavailable: {error}");
@@ -116,6 +124,16 @@ async fn main() {
         warn!("[phase3-accounting] no trustworthy account/funder address; ledger remains uninitialized");
     }
 
+    let execution_runtime = Arc::new(ExecutionRuntime::new(
+        cfg.phase3.live_execution_enabled,
+        cfg.phase2.risk.kill_switch,
+        Arc::clone(&orchestrator.execution_coordinator),
+        execution_client,
+        accounting_rx.clone(),
+        orchestrator.binance_book_rx.clone(),
+        orchestrator.poly_book_rx.clone(),
+    ));
+
     let shadow_shutdown = Arc::new(Notify::new());
     let shadow_task = if cfg.phase2.shadow_enabled {
         Some(shadow_runtime::spawn_shadow_runtime(
@@ -128,6 +146,7 @@ async fn main() {
             },
             &orchestrator,
             accounting_rx,
+            Arc::clone(&execution_runtime),
             Arc::clone(&shadow_shutdown),
         ))
     } else {
@@ -139,8 +158,16 @@ async fn main() {
 
     loop {
         tokio::select! {
-            _ = sigterm.recv() => { info!("SIGTERM — shutting down"); break; }
-            _ = sigint.recv()  => { info!("SIGINT — shutting down");  break; }
+            _ = sigterm.recv() => {
+                info!("SIGTERM — shutting down");
+                execution_runtime.activate_kill_switch();
+                break;
+            }
+            _ = sigint.recv()  => {
+                info!("SIGINT — shutting down");
+                execution_runtime.activate_kill_switch();
+                break;
+            }
             _ = health_tick.tick() => { orchestrator.log_health(); }
         }
     }
@@ -151,6 +178,8 @@ async fn main() {
             warn!("[phase2-shadow] task join error: {:?}", e);
         }
     }
+
+    execution_runtime.shutdown(true).await;
 
     accounting_shutdown.notify_one();
     if let Some(runtime) = accounting_runtime {
