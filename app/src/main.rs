@@ -1,5 +1,6 @@
 mod accounting_runtime;
 mod config;
+mod edge_lab_runtime;
 mod execution_runtime;
 mod orchestrator;
 mod shadow_runtime;
@@ -65,6 +66,28 @@ async fn main() {
             std::process::exit(1);
         }
     };
+    let edge_lab_runtime = if cfg.phase5.enabled {
+        match edge_lab_runtime::spawn_edge_lab_runtime(&cfg, &orchestrator) {
+            Ok(runtime) => {
+                info!(
+                    session_id = %runtime.session_id,
+                    records_path = %runtime.records_path,
+                    outcomes_path = %runtime.outcomes_path,
+                    "[phase5] edge lab capture enabled; live execution remains disabled"
+                );
+                Some(runtime)
+            }
+            Err(error) => {
+                eprintln!("[fatal] Phase 5 edge lab initialization failed: {error}");
+                orchestrator.shutdown().await;
+                std::process::exit(1);
+            }
+        }
+    } else {
+        info!("[phase5] edge lab disabled by configuration");
+        None
+    };
+
     let accounting_shutdown = Arc::new(Notify::new());
     let accounting_runtime = orchestrator.take_poly_fill_rx().map(|fill_rx| {
         accounting_runtime::spawn_accounting_runtime(fill_rx, Arc::clone(&accounting_shutdown))
@@ -176,6 +199,15 @@ async fn main() {
     if let Some(task) = shadow_task {
         if let Err(e) = task.await {
             warn!("[phase2-shadow] task join error: {:?}", e);
+        }
+    }
+
+    if let Some(runtime) = edge_lab_runtime {
+        runtime.shutdown.notify_one();
+        match runtime.task.await {
+            Ok(Ok(())) => info!("[phase5] edge lab stopped cleanly"),
+            Ok(Err(error)) => warn!("[phase5] edge lab stopped with error: {error}"),
+            Err(error) => warn!("[phase5] edge lab task join error: {error}"),
         }
     }
 

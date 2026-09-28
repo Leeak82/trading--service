@@ -30,6 +30,8 @@ pub struct BookEvent {
     pub bids: Vec<WireLevel>,
     pub asks: Vec<WireLevel>,
     pub timestamp: Option<String>,
+    pub hash: Option<String>,
+    pub tick_size: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -53,6 +55,7 @@ pub struct PriceChange {
     pub size: String,
     pub best_bid: Option<String>,
     pub best_ask: Option<String>,
+    pub hash: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -7,9 +7,14 @@ use core_types::{
     book::BookSnapshot,
     error::BotError,
     feed::{FeedHealth, FeedStatus},
+    numeric::Timestamp,
+    EventTiming, TimedBookSnapshot,
 };
 use futures::{SinkExt, StreamExt};
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     sync::{watch, Notify},
     time::{interval, sleep, MissedTickBehavior},
@@ -17,7 +22,7 @@ use tokio::{
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tracing::{info, warn};
 
-const WS_BASE: &str = "wss://stream.binance.com:9443/ws";
+const WS_BASE: &str = "wss://data-stream.binance.vision/ws";
 const SNAPSHOT_LIMIT: u32 = 5000;
 const STALE_THRESHOLD_MS: u64 = 10_000;
 const STALE_CHECK_INTERVAL_SECS: u64 = 2;
@@ -28,6 +33,7 @@ const BACKOFF_MULTIPLIER: u64 = 2;
 #[derive(Clone)]
 pub struct BinanceFeedHandle {
     pub book_rx: watch::Receiver<Option<BookSnapshot>>,
+    pub timed_book_rx: watch::Receiver<Option<TimedBookSnapshot>>,
     pub health_rx: watch::Receiver<FeedHealth>,
     pub shutdown: Arc<Notify>,
 }
@@ -36,6 +42,7 @@ pub struct BinanceFeed {
     symbol: String,
     http: reqwest::Client,
     book_tx: watch::Sender<Option<BookSnapshot>>,
+    timed_book_tx: watch::Sender<Option<TimedBookSnapshot>>,
     health_tx: watch::Sender<FeedHealth>,
     shutdown: Arc<Notify>,
 }
@@ -44,10 +51,12 @@ impl BinanceFeed {
     pub fn new(symbol: impl Into<String>) -> (Self, BinanceFeedHandle) {
         let symbol = symbol.into().to_uppercase();
         let (book_tx, book_rx) = watch::channel(None);
+        let (timed_book_tx, timed_book_rx) = watch::channel(None);
         let (health_tx, health_rx) = watch::channel(FeedHealth::new());
         let shutdown = Arc::new(Notify::new());
         let handle = BinanceFeedHandle {
             book_rx,
+            timed_book_rx,
             health_rx,
             shutdown: Arc::clone(&shutdown),
         };
@@ -55,6 +64,7 @@ impl BinanceFeed {
             symbol,
             http: reqwest::Client::new(),
             book_tx,
+            timed_book_tx,
             health_tx,
             shutdown,
         };
@@ -109,7 +119,7 @@ impl BinanceFeed {
                         None => return Err(BotError::FeedDisconnected),
                         Some(Err(e)) => return Err(BotError::WebSocket(e.to_string())),
                         Some(Ok(Message::Text(text))) => {
-                            let delta = self.parse_delta(&text)?;
+                            let (delta, _) = self.parse_delta(&text)?;
                             book.buffer_delta(delta)?;
                             self.record_message();
                         }
@@ -127,7 +137,17 @@ impl BinanceFeed {
 
         book.apply_snapshot(&snapshot.bids, &snapshot.asks, snapshot.last_update_id)?;
         self.set_status(FeedStatus::Live);
-        self.publish_book(&book);
+        let initial_now = Timestamp::now_ms().as_ms();
+        self.publish_book(
+            &book,
+            Some(EventTiming {
+                venue_event_timestamp_ms: None,
+                received_at_ms: initial_now,
+                processed_at_ms: initial_now,
+                internal_processing_us: 0,
+                update_id: book.last_update_id(),
+            }),
+        );
         info!(
             "[binance] synchronised at lastUpdateId={}",
             snapshot.last_update_id
@@ -151,15 +171,28 @@ impl BinanceFeed {
                         None => return Err(BotError::FeedDisconnected),
                         Some(Err(e)) => return Err(BotError::WebSocket(e.to_string())),
                         Some(Ok(Message::Text(text))) => {
-                            let delta = self.parse_delta(&text)?;
+                            let received_at_ms = Timestamp::now_ms().as_ms();
+                            let processing_started = Instant::now();
+                            let (delta, venue_event_timestamp_ms) = self.parse_delta(&text)?;
+                            let update_id = delta.final_update_id;
                             match book.apply_delta(delta) {
                                 Ok(()) => {
-                                    self.publish_book(&book);
+                                    let processed_at_ms = Timestamp::now_ms().as_ms();
+                                    self.publish_book(
+                                        &book,
+                                        Some(EventTiming {
+                                            venue_event_timestamp_ms: Some(venue_event_timestamp_ms),
+                                            received_at_ms,
+                                            processed_at_ms,
+                                            internal_processing_us: processing_started.elapsed().as_micros() as u64,
+                                            update_id,
+                                        }),
+                                    );
                                     self.record_message();
                                 }
                                 Err(e @ BotError::BookGap { .. }) => {
                                     warn!("[binance] gap — triggering fail-closed resync");
-                                    self.set_status(FeedStatus::Resyncing);
+                                    self.record_resync();
                                     return Err(e);
                                 }
                                 Err(e) => return Err(e),
@@ -177,7 +210,7 @@ impl BinanceFeed {
             }
         }
     }
-    fn parse_delta(&self, text: &str) -> Result<BinanceDelta, BotError> {
+    fn parse_delta(&self, text: &str) -> Result<(BinanceDelta, u64), BotError> {
         let event: WsDepthEvent =
             serde_json::from_str(text).map_err(|e| BotError::MalformedMessage {
                 reason: e.to_string(),
@@ -215,12 +248,15 @@ impl BinanceFeed {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        Ok(BinanceDelta {
-            first_update_id: event.first_update_id,
-            final_update_id: event.final_update_id,
-            bids,
-            asks,
-        })
+        Ok((
+            BinanceDelta {
+                first_update_id: event.first_update_id,
+                final_update_id: event.final_update_id,
+                bids,
+                asks,
+            },
+            event.event_time,
+        ))
     }
 
     async fn fetch_with_retry(&self) -> Result<crate::snapshot::ParsedSnapshot, BotError> {
@@ -261,10 +297,22 @@ impl BinanceFeed {
         self.health_tx.send_modify(FeedHealth::record_reconnect);
     }
 
-    fn publish_book(&self, book: &BinanceBook) {
+    fn record_resync(&self) {
+        self.health_tx.send_modify(FeedHealth::record_resync);
+    }
+
+    fn publish_book(&self, book: &BinanceBook, timing: Option<EventTiming>) {
         if book.is_valid() {
             if let Ok(snapshot) = book.snapshot() {
-                let _ = self.book_tx.send(Some(snapshot));
+                let _ = self.book_tx.send(Some(snapshot.clone()));
+                if let Some(timing) = timing {
+                    if timing.update_id == snapshot.last_update_id {
+                        let _ = self.timed_book_tx.send(Some(TimedBookSnapshot {
+                            book: snapshot,
+                            timing,
+                        }));
+                    }
+                }
             }
         }
     }
@@ -298,6 +346,16 @@ mod tests {
     }
 
     #[test]
+    fn test_record_resync_advances_health_epoch() {
+        let (feed, handle) = BinanceFeed::new("BTCUSDT");
+        assert_eq!(handle.health_rx.borrow().resync_count, 0);
+        feed.record_resync();
+        let health = handle.health_rx.borrow().clone();
+        assert_eq!(health.resync_count, 1);
+        assert_eq!(health.status, FeedStatus::Resyncing);
+    }
+
+    #[test]
     fn test_parse_delta_rejects_wrong_symbol() {
         let (feed, _) = BinanceFeed::new("BTCUSDT");
         let raw = r#"{"e":"depthUpdate","E":1,"s":"ETHUSDT","U":1,"u":1,"b":[],"a":[]}"#;
@@ -312,7 +370,8 @@ mod tests {
         let (feed, _) = BinanceFeed::new("BTCUSDT");
         let raw =
             r#"{"e":"depthUpdate","E":1,"s":"BTCUSDT","U":10,"u":12,"b":[["1.0","2.0"]],"a":[]}"#;
-        let delta = feed.parse_delta(raw).unwrap();
+        let (delta, event_time) = feed.parse_delta(raw).unwrap();
+        assert_eq!(event_time, 1);
         assert_eq!(delta.first_update_id, 10);
         assert_eq!(delta.final_update_id, 12);
     }

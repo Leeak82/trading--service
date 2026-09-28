@@ -7,6 +7,7 @@ members = [
     "market-polymarket",
     "intelligence-engine",
     "execution-engine",
+    "edge-lab",
     "app",
 ]
 

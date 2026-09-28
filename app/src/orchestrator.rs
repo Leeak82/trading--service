@@ -1,5 +1,8 @@
 use crate::config::Config;
-use core_types::{book::BookSnapshot, feed::FeedHealth, numeric::Price, order::FillEvent};
+use core_types::{
+    book::BookSnapshot, feed::FeedHealth, numeric::Price, order::FillEvent, TimedBookSnapshot,
+    TimedTopOfBook,
+};
 use execution_engine::ExecutionCoordinator;
 use market_binance::feed::BinanceFeed;
 use market_polymarket::{
@@ -15,8 +18,11 @@ use tracing::{info, warn};
 
 pub struct Orchestrator {
     pub binance_book_rx: watch::Receiver<Option<BookSnapshot>>,
+    pub binance_timed_book_rx: watch::Receiver<Option<TimedBookSnapshot>>,
     pub binance_health_rx: watch::Receiver<FeedHealth>,
     pub poly_book_rx: watch::Receiver<Option<BookSnapshot>>,
+    pub poly_timed_book_rx: watch::Receiver<Option<TimedBookSnapshot>>,
+    pub poly_top_of_book_rx: watch::Receiver<Option<TimedTopOfBook>>,
     pub poly_tick_size_rx: watch::Receiver<Option<Price>>,
     pub poly_health_rx: watch::Receiver<FeedHealth>,
     pub poly_fill_rx: Option<mpsc::Receiver<FillEvent>>,
@@ -38,6 +44,7 @@ impl Orchestrator {
         info!("[orchestrator] starting feeds");
         let (binance_feed, binance_handle) = BinanceFeed::new(&cfg.binance_symbol);
         let binance_book_rx = binance_handle.book_rx.clone();
+        let binance_timed_book_rx = binance_handle.timed_book_rx.clone();
         let binance_health_rx = binance_handle.health_rx.clone();
         let binance_shutdown = Arc::clone(&binance_handle.shutdown);
         let binance_task = tokio::spawn(async move { binance_feed.run().await });
@@ -49,6 +56,8 @@ impl Orchestrator {
         let (poly_feed, poly_handle) =
             PolymarketFeed::new(&cfg.polymarket_market_id, &cfg.polymarket_token_id);
         let poly_book_rx = poly_handle.book_rx.clone();
+        let poly_timed_book_rx = poly_handle.timed_book_rx.clone();
+        let poly_top_of_book_rx = poly_handle.top_of_book_rx.clone();
         let poly_tick_size_rx = poly_handle.tick_size_rx.clone();
         let poly_health_rx = poly_handle.health_rx.clone();
         let poly_shutdown = Arc::clone(&poly_handle.shutdown);
@@ -99,8 +108,11 @@ impl Orchestrator {
 
         Ok(Self {
             binance_book_rx,
+            binance_timed_book_rx,
             binance_health_rx,
             poly_book_rx,
+            poly_timed_book_rx,
+            poly_top_of_book_rx,
             poly_tick_size_rx,
             poly_health_rx,
             poly_fill_rx,

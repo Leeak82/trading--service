@@ -4,7 +4,7 @@ version: 0.2
 #   Image        : aws/codebuild/amazonlinux-aarch64-standard:3.0
 #   Environment  : ARM_CONTAINER
 #   Compute type : BUILD_GENERAL1_SMALL
-#   Region       : ap-southeast-1
+#   Region       : us-west-2
 
 env:
   variables:

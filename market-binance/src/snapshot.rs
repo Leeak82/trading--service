@@ -14,7 +14,7 @@ pub async fn fetch_snapshot(
     limit: u32,
 ) -> Result<ParsedSnapshot, BotError> {
     let url = format!(
-        "https://api.binance.com/api/v3/depth?symbol={}&limit={}",
+        "https://data-api.binance.vision/api/v3/depth?symbol={}&limit={}",
         symbol.to_uppercase(),
         limit
     );

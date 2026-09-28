@@ -18,6 +18,17 @@ pub struct Phase2Config {
     pub fee_schedule: FeeSchedule,
 }
 
+#[derive(Debug, Clone)]
+pub struct Phase5Config {
+    pub enabled: bool,
+    pub state_dir: String,
+    pub reference_move_ppm: u64,
+    pub min_event_separation_ms: u64,
+    pub max_reaction_horizon_ms: u64,
+    pub reprice_ticks: u64,
+    pub clock_disagreement_tolerance_ms: u64,
+}
+
 #[derive(Clone)]
 pub struct Phase3Config {
     pub live_execution_enabled: bool,
@@ -40,6 +51,7 @@ pub struct Config {
     pub polymarket_signer_address: Option<String>,
     pub phase2: Phase2Config,
     pub phase3: Phase3Config,
+    pub phase5: Phase5Config,
     pub log_level: String,
 }
 
@@ -71,6 +83,7 @@ impl Config {
         let polymarket_token_id = polymarket_token_id.unwrap();
         let phase2 = Phase2Config::from_env()?;
         let phase3 = Phase3Config::from_env()?;
+        let phase5 = Phase5Config::from_env()?;
         Ok(Self {
             binance_symbol,
             polymarket_market_id,
@@ -81,6 +94,7 @@ impl Config {
             polymarket_signer_address,
             phase2,
             phase3,
+            phase5,
             log_level: env::var("LOG_LEVEL").unwrap_or_else(|_| "info".to_string()),
         })
     }
@@ -214,6 +228,59 @@ impl Phase2Config {
         {
             return Err(
                 "Phase 2 exposure limits must satisfy order <= market <= total".to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Default for Phase5Config {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            state_dir: ".state/phase5".to_string(),
+            reference_move_ppm: 100,
+            min_event_separation_ms: 250,
+            max_reaction_horizon_ms: 5_000,
+            reprice_ticks: 1,
+            clock_disagreement_tolerance_ms: 25,
+        }
+    }
+}
+
+impl Phase5Config {
+    fn from_env() -> Result<Self, String> {
+        let mut cfg = Self::default();
+        cfg.enabled = env_bool("PHASE5_EDGE_LAB_ENABLED", cfg.enabled)?;
+        cfg.state_dir = env::var("PHASE5_STATE_DIR").unwrap_or_else(|_| cfg.state_dir.clone());
+        cfg.reference_move_ppm = env_u64("PHASE5_REFERENCE_MOVE_PPM", cfg.reference_move_ppm)?;
+        cfg.min_event_separation_ms = env_u64(
+            "PHASE5_MIN_EVENT_SEPARATION_MS",
+            cfg.min_event_separation_ms,
+        )?;
+        cfg.max_reaction_horizon_ms = env_u64(
+            "PHASE5_MAX_REACTION_HORIZON_MS",
+            cfg.max_reaction_horizon_ms,
+        )?;
+        cfg.reprice_ticks = env_u64("PHASE5_REPRICE_TICKS", cfg.reprice_ticks)?;
+        cfg.clock_disagreement_tolerance_ms = env_u64(
+            "PHASE5_CLOCK_DISAGREEMENT_TOLERANCE_MS",
+            cfg.clock_disagreement_tolerance_ms,
+        )?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        if self.state_dir.trim().is_empty() {
+            return Err("PHASE5_STATE_DIR must not be empty".to_string());
+        }
+        if self.reference_move_ppm == 0
+            || self.max_reaction_horizon_ms == 0
+            || self.reprice_ticks == 0
+        {
+            return Err(
+                "Phase 5 move threshold, horizon, and reprice ticks must be > 0".to_string(),
             );
         }
         Ok(())
@@ -381,6 +448,7 @@ mod tests {
             polymarket_signer_address: None,
             phase2: Phase2Config::default(),
             phase3: Phase3Config::default(),
+            phase5: Phase5Config::default(),
             log_level: "info".to_string(),
         }
     }
@@ -395,6 +463,7 @@ mod tests {
             polymarket_signer_address: Some("0xabc".to_string()),
             phase2: Phase2Config::default(),
             phase3: Phase3Config::default(),
+            phase5: Phase5Config::default(),
             log_level: "info".to_string(),
         }
     }
@@ -437,5 +506,13 @@ mod tests {
         let cfg = Phase3Config::default();
         assert!(!cfg.live_execution_enabled);
         assert_eq!(cfg.max_daily_loss, Value::ZERO);
+    }
+
+    #[test]
+    fn phase5_defaults_to_disabled_read_only_capture() {
+        let cfg = Phase5Config::default();
+        assert!(!cfg.enabled);
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.reprice_ticks, 1);
     }
 }

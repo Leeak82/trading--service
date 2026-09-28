@@ -101,13 +101,23 @@ impl PolymarketBook {
         self.touch();
         Ok(())
     }
-    pub fn apply_best_bid_ask(&mut self, ev: &PolymarketBestBidAsk) -> Result<(), BotError> {
+    pub fn reconcile_reported_bbo(&mut self, ev: &PolymarketBestBidAsk) -> Result<(), BotError> {
         self.require_valid()?;
-        self.touch();
+        if let Some(reported_bid) = ev.best_bid {
+            self.bids.remove_above(reported_bid);
+        }
+        if let Some(reported_ask) = ev.best_ask {
+            self.asks.remove_below(reported_ask);
+        }
+        self.apply_best_bid_ask(ev)
+    }
+
+    pub fn validate_reported_bbo(&mut self, ev: &PolymarketBestBidAsk) -> Result<(), BotError> {
+        self.require_valid()?;
         if let Some(reported_bid) = ev.best_bid {
             if let Some(local_bid) = self.bids.best_descending() {
                 if local_bid.price != reported_bid {
-                    warn!("best-bid mismatch");
+                    warn!(local=?local_bid.price, reported=?reported_bid, "best-bid mismatch");
                     self.invalidate();
                     return Err(BotError::BookInvalid);
                 }
@@ -116,13 +126,19 @@ impl PolymarketBook {
         if let Some(reported_ask) = ev.best_ask {
             if let Some(local_ask) = self.asks.best_ascending() {
                 if local_ask.price != reported_ask {
-                    warn!("best-ask mismatch");
+                    warn!(local=?local_ask.price, reported=?reported_ask, "best-ask mismatch");
                     self.invalidate();
                     return Err(BotError::BookInvalid);
                 }
             }
         }
         Ok(())
+    }
+
+    pub fn apply_best_bid_ask(&mut self, ev: &PolymarketBestBidAsk) -> Result<(), BotError> {
+        self.require_valid()?;
+        self.touch();
+        self.validate_reported_bbo(ev)
     }
     pub fn record_trade(&mut self, _ev: &PolymarketTrade) -> Result<(), BotError> {
         self.require_valid()?;
@@ -232,6 +248,23 @@ mod tests {
         .unwrap();
         assert_eq!(book.state(), BookState::Synchronized);
     }
+    #[test]
+    fn test_polymarket_reconcile_reported_bbo_prunes_stale_better_levels() {
+        let mut book = make_book();
+        book.apply_snapshot(
+            &snap_levels(&[(0.49, 10.0), (0.46, 20.0)]),
+            &snap_levels(&[(0.50, 15.0), (0.53, 25.0)]),
+        );
+        book.reconcile_reported_bbo(&PolymarketBestBidAsk {
+            best_bid: Some(Price::from_f64(0.46)),
+            best_ask: Some(Price::from_f64(0.53)),
+        })
+        .unwrap();
+        let snapshot = book.snapshot().unwrap();
+        assert_eq!(snapshot.bids[0].price, Price::from_f64(0.46));
+        assert_eq!(snapshot.asks[0].price, Price::from_f64(0.53));
+    }
+
     #[test]
     fn test_polymarket_best_bid_ask_mismatch_invalidates() {
         let mut book = make_book();

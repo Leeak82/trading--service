@@ -599,16 +599,20 @@ dependencies = [
  "anyhow",
  "book-engine",
  "core-types",
+ "edge-lab",
  "execution-engine",
+ "hex",
  "intelligence-engine",
  "market-binance",
  "market-polymarket",
  "serde",
  "serde_json",
+ "sha2",
  "thiserror 1.0.69",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]
@@ -1657,6 +1661,20 @@ dependencies = [
  "serdect",
  "signature",
  "spki",
+]
+
+[[package]]
+name = "edge-lab"
+version = "0.1.0"
+dependencies = [
+ "core-types",
+ "hex",
+ "intelligence-engine",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
+ "uuid",
 ]
 
 [[package]]
