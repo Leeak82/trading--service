@@ -265,8 +265,11 @@ pub fn kalshi_quadratic_taker_trade_fee(
         return None;
     }
     let rate = Decimal::new(7, 2);
-    let raw = multiplier * rate * contracts * price * (Decimal::ONE - price);
-    Some(raw.round_dp_with_strategy(2, RoundingStrategy::ToPositiveInfinity))
+    let position_cost = contracts * price;
+    let raw_fee = multiplier * rate * contracts * price * (Decimal::ONE - price);
+    let rounded_total =
+        (position_cost + raw_fee).round_dp_with_strategy(4, RoundingStrategy::ToPositiveInfinity);
+    Some(rounded_total - position_cost)
 }
 
 pub fn sweep_asks(
@@ -505,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    fn quadratic_fee_matches_general_formula_and_cent_rounding() {
+    fn quadratic_fee_matches_current_centicent_total_rounding() {
         assert_eq!(
             kalshi_quadratic_taker_trade_fee(
                 Decimal::new(50, 2),
@@ -516,8 +519,19 @@ mod tests {
         );
         assert_eq!(
             kalshi_quadratic_taker_trade_fee(Decimal::new(10, 2), Decimal::ONE, Decimal::ONE),
-            Some(Decimal::new(1, 2))
+            Some(Decimal::new(63, 4))
         );
+    }
+
+    #[test]
+    fn fee_rounding_applies_to_fee_plus_position_cost() {
+        let price = Decimal::new(1234, 4);
+        let contracts = Decimal::new(123, 2);
+        let fee = kalshi_quadratic_taker_trade_fee(price, contracts, Decimal::ONE).unwrap();
+        let raw_fee = Decimal::new(7, 2) * contracts * price * (Decimal::ONE - price);
+        let expected_total = (contracts * price + raw_fee)
+            .round_dp_with_strategy(4, RoundingStrategy::ToPositiveInfinity);
+        assert_eq!(contracts * price + fee, expected_total);
     }
 
     #[test]
