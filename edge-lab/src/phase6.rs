@@ -266,7 +266,7 @@ pub fn kalshi_quadratic_taker_trade_fee(
     }
     let rate = Decimal::new(7, 2);
     let raw = multiplier * rate * contracts * price * (Decimal::ONE - price);
-    Some(raw.round_dp_with_strategy(6, RoundingStrategy::ToPositiveInfinity))
+    Some(raw.round_dp_with_strategy(2, RoundingStrategy::ToPositiveInfinity))
 }
 
 pub fn sweep_asks(
@@ -505,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn quadratic_fee_matches_general_formula_before_account_rounding() {
+    fn quadratic_fee_matches_general_formula_and_cent_rounding() {
         assert_eq!(
             kalshi_quadratic_taker_trade_fee(
                 Decimal::new(50, 2),
@@ -516,7 +516,7 @@ mod tests {
         );
         assert_eq!(
             kalshi_quadratic_taker_trade_fee(Decimal::new(10, 2), Decimal::ONE, Decimal::ONE),
-            Some(Decimal::new(63, 4))
+            Some(Decimal::new(1, 2))
         );
     }
 
