@@ -160,6 +160,7 @@ struct TimedPrice {
 struct Shared {
     state: RwLock<DashboardState>,
     selected_profile: RwLock<String>,
+    selected_market: RwLock<String>,
 }
 
 fn wall_ms() -> u64 {
@@ -336,6 +337,142 @@ async fn discover(client: &reqwest::Client, spec: ProfileSpec) -> Result<MarketI
     })
 }
 
+async fn discover_exact(
+    client: &reqwest::Client,
+    spec: ProfileSpec,
+    ticker: &str,
+) -> Result<MarketIdentity> {
+    let url = format!("{KALSHI_BASE}/markets/{ticker}");
+    let root: Value = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let market = root
+        .get("market")
+        .ok_or_else(|| anyhow!("market missing"))?;
+    let event_ticker = market
+        .get("event_ticker")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("event ticker missing"))?;
+    let open_time_ms = market
+        .get("open_time")
+        .and_then(Value::as_str)
+        .and_then(parse_time_ms)
+        .ok_or_else(|| anyhow!("open time missing"))?;
+    let close_time_ms = market
+        .get("close_time")
+        .and_then(Value::as_str)
+        .and_then(parse_time_ms)
+        .ok_or_else(|| anyhow!("close time missing"))?;
+    Ok(MarketIdentity {
+        profile: spec.key.into(),
+        horizon_label: spec.label.into(),
+        series: spec.series.into(),
+        event_ticker: event_ticker.into(),
+        market_ticker: ticker.into(),
+        open_time_ms,
+        close_time_ms,
+        strike_type: market
+            .get("strike_type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown")
+            .into(),
+        floor: market.get("floor_strike").and_then(Value::as_f64),
+        cap: market.get("cap_strike").and_then(Value::as_f64),
+        rules_primary: market
+            .get("rules_primary")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .into(),
+    })
+}
+
+async fn contract_options(client: &reqwest::Client, spec: ProfileSpec) -> Result<Value> {
+    let url = format!(
+        "{KALSHI_BASE}/events?series_ticker={}&status=open&with_nested_markets=true&limit=50",
+        spec.series
+    );
+    let root: Value = client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let now = wall_ms();
+    let target = spec.target_secs as i128 * 1000;
+    let mut chosen: Option<(i128, &Value)> = None;
+    for e in root
+        .get("events")
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("events array missing"))?
+    {
+        let timing = e
+            .get("markets")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|m| m.get("status").and_then(Value::as_str) == Some("active"))
+            .filter_map(|m| {
+                let o = m.get("open_time")?.as_str().and_then(parse_time_ms)?;
+                let c = m.get("close_time")?.as_str().and_then(parse_time_ms)?;
+                Some((o, c))
+            })
+            .filter(|(o, c)| *o <= now && now < *c)
+            .next();
+        let Some((o, c)) = timing else { continue };
+        let score = ((c - o) as i128 - target).abs();
+        if chosen.as_ref().is_none_or(|(b, _)| score < *b) {
+            chosen = Some((score, e));
+        }
+    }
+    let (_, event) =
+        chosen.ok_or_else(|| anyhow!("no currently-open contracts for {}", spec.label))?;
+    let mut out = Vec::new();
+    for m in event
+        .get("markets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if m.get("status").and_then(Value::as_str) != Some("active") {
+            continue;
+        }
+        let ticker = m.get("ticker").and_then(Value::as_str).unwrap_or("");
+        if ticker.is_empty() {
+            continue;
+        }
+        let strike = m
+            .get("strike_type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        let floor = m.get("floor_strike").and_then(Value::as_f64);
+        let cap = m.get("cap_strike").and_then(Value::as_f64);
+        let label = match strike {
+            "greater" => format!("> ${:.2}", floor.unwrap_or_default()),
+            "greater_or_equal" => format!(">= ${:.2}", floor.unwrap_or_default()),
+            "less" => format!("< ${:.2}", cap.unwrap_or_default()),
+            "between" => format!(
+                "${:.2} - ${:.2}",
+                floor.unwrap_or_default(),
+                cap.unwrap_or_default()
+            ),
+            _ => ticker.into(),
+        };
+        out.push(json!({"ticker":ticker,"label":label,"close_time":m.get("close_time").cloned().unwrap_or(Value::Null)}));
+    }
+    out.sort_by(|a, b| {
+        a.get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .cmp(b.get("label").and_then(Value::as_str).unwrap_or(""))
+    });
+    Ok(Value::Array(out))
+}
+
 async fn get_json(client: &reqwest::Client, url: String) -> Result<(Value, u64)> {
     let start = wall_ms();
     let v = client
@@ -485,6 +622,7 @@ async fn poll_loop(shared: Arc<Shared>, cfg: Config) {
     let mut close_sample: Option<(u64, f64)> = None;
     loop {
         let selected = shared.selected_profile.read().await.clone();
+        let selected_market = shared.selected_market.read().await.clone();
         if selected != active_profile {
             active_profile = selected.clone();
             identity = None;
@@ -502,11 +640,17 @@ async fn poll_loop(shared: Arc<Shared>, cfg: Config) {
         }
         let spec = profile_spec(&active_profile);
         let now = wall_ms();
-        if identity
-            .as_ref()
-            .is_none_or(|m| m.close_time_ms + 30_000 <= now)
-        {
-            match discover(&client, spec).await {
+        let must_reload = identity.as_ref().is_none_or(|m| {
+            m.close_time_ms + 30_000 <= now
+                || (!selected_market.is_empty() && m.market_ticker != selected_market)
+        });
+        if must_reload {
+            let found = if selected_market.is_empty() {
+                discover(&client, spec).await
+            } else {
+                discover_exact(&client, spec, &selected_market).await
+            };
+            match found {
                 Ok(v) => identity = Some(v),
                 Err(e) => {
                     shared.state.write().await.error = Some(e.to_string());
@@ -653,10 +797,33 @@ async fn handle(mut socket: TcpStream, shared: Arc<Shared>) -> Result<()> {
             "application/json; charset=utf-8",
             serde_json::to_string(&*shared.state.read().await)?,
         )
+    } else if path == "/api/contracts" {
+        let profile = shared.selected_profile.read().await.clone();
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(4))
+            .user_agent("private-phase6-cockpit/0.3")
+            .build()?;
+        match contract_options(&client, profile_spec(&profile)).await {
+            Ok(v) => ("200 OK", "application/json; charset=utf-8", v.to_string()),
+            Err(e) => (
+                "500 Internal Server Error",
+                "application/json; charset=utf-8",
+                json!({"error":e.to_string()}).to_string(),
+            ),
+        }
+    } else if path == "/api/select-market" {
+        let market = query_param(target, "market").unwrap_or_default();
+        *shared.selected_market.write().await = market.clone();
+        (
+            "200 OK",
+            "application/json; charset=utf-8",
+            json!({"ok":true,"market":market}).to_string(),
+        )
     } else if path == "/api/select" {
         let p = query_param(target, "profile").unwrap_or_default();
         if valid_profile(&p) {
             *shared.selected_profile.write().await = p.clone();
+            shared.selected_market.write().await.clear();
             (
                 "200 OK",
                 "application/json; charset=utf-8",
@@ -684,27 +851,29 @@ async fn handle(mut socket: TcpStream, shared: Arc<Shared>) -> Result<()> {
     Ok(())
 }
 
-const HTML: &str = r#"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Kalshi Coinbase Close Cockpit</title><style>
-:root{font-family:Inter,system-ui,sans-serif;background:#071018;color:#eef5f9}*{box-sizing:border-box}body{margin:0;background:#071018;min-height:100vh}.wrap{max-width:980px;margin:auto;padding:16px}.top{display:flex;justify-content:space-between;gap:12px;align-items:center}.badge{padding:8px 11px;border:1px solid #294454;border-radius:999px;font-size:12px;color:#a5bac6}.profiles{display:flex;gap:8px;margin:14px 0;flex-wrap:wrap}.profiles button{background:#0d1922;color:#b8cbd6;border:1px solid #294454;border-radius:10px;padding:10px 16px;font-weight:800}.profiles button.on{background:#18384a;color:white}.match{margin:12px 0;padding:12px;border-radius:12px;border:1px solid #294454;background:#0d1922;font-weight:800}.good{color:#55e38b}.wait{color:#f2c96f}.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.card{background:#0d1922;border:1px solid #1d3443;border-radius:18px;padding:20px;min-height:330px}.label{font-size:12px;text-transform:uppercase;letter-spacing:.12em;color:#7793a4}.big{font-size:34px;font-weight:900;margin:10px 0}.sub{font-size:13px;color:#a2b6c1;line-height:1.45}.metric{display:flex;justify-content:space-between;gap:12px;border-top:1px solid #17303f;padding:10px 0;font-size:14px}.metric:first-of-type{margin-top:16px}.foot{margin-top:12px;font-size:11px;color:#6f8999}@media(max-width:760px){.grid{grid-template-columns:1fr}.top{flex-direction:column;align-items:flex-start}.card{min-height:0}}</style></head><body><div class='wrap'><div class='top'><div><div class='label'>PRIVATE</div><h1>Kalshi Close → Coinbase</h1></div><div class='badge'>LIVE ORDERS OFF</div></div><div class='profiles'><button data-p='15m'>15 MIN</button><button data-p='1h'>1 HOUR</button><button data-p='24h'>DAILY / ~24H</button></div><div id='match' class='match wait'>WAITING FOR CONTRACT</div><div id='root' class='grid'></div><div class='foot' id='foot'></div></div><script>
-localStorage.removeItem('p6_whale_signals');localStorage.removeItem('p6_whale_history');let profile=localStorage.getItem('p6_profile')||'15m';
-let lastClose=null;try{lastClose=JSON.parse(localStorage.getItem('p6_last_close_'+profile)||'null')}catch{}
+const HTML: &str = r#"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>BTC Close Cockpit</title><style>
+:root{font-family:Inter,system-ui,sans-serif;background:#071018;color:#eef5f9}*{box-sizing:border-box}body{margin:0;background:#071018;min-height:100vh}.wrap{max-width:760px;margin:auto;padding:16px}.top{display:flex;justify-content:space-between;align-items:center;gap:10px}.badge{padding:7px 10px;border:1px solid #294454;border-radius:999px;font-size:11px;color:#9fb5c2}.profiles{display:flex;gap:8px;margin:14px 0}.profiles button{flex:1;background:#0d1922;color:#b8cbd6;border:1px solid #294454;border-radius:10px;padding:10px;font-weight:800}.profiles button.on{background:#18384a;color:white}.contractpick{margin:0 0 14px}.contractpick select{width:100%;background:#0d1922;color:#eef5f9;border:1px solid #294454;border-radius:10px;padding:12px;font-size:15px;font-weight:800}.stack{display:grid;gap:12px}.block{background:#0d1922;border:2px solid #1d3443;border-radius:18px;padding:20px;transition:.2s}.n{font-size:12px;color:#7793a4;font-weight:900;letter-spacing:.12em}.q{font-size:26px;font-weight:900;margin-top:8px}.v{font-size:42px;font-weight:950;margin-top:8px}.s{font-size:13px;color:#a2b6c1;margin-top:6px}.open{border-color:#2e6078}.pending{background:#2a230d;border-color:#b89a34}.yes{background:#0d2a19;border-color:#42c779;box-shadow:0 0 28px #42c77930}.no{background:#311315;border-color:#df5e65;box-shadow:0 0 28px #df5e6530}.up{background:#0d2a19;border-color:#42c779}.down{background:#311315;border-color:#df5e65}.wait{background:#2a230d;border-color:#b89a34}.foot{margin-top:12px;font-size:11px;color:#6f8999;text-align:center}@media(max-width:560px){.q{font-size:22px}.v{font-size:36px}}</style></head><body><div class='wrap'><div class='top'><div><div class='n'>PRIVATE</div><h1>BTC Close Cockpit</h1></div><div class='badge'>LIVE ORDERS OFF</div></div><div class='profiles'><button data-p='15m'>15 MIN</button><button data-p='1h'>1 HOUR</button><button data-p='24h'>DAILY</button></div><div class='contractpick'><select id='contract'><option>Loading live Kalshi contracts…</option></select></div><div id='root' class='stack'></div><div class='foot' id='foot'></div></div><script>
+let profile=localStorage.getItem('p6_profile')||'15m';
 const money=v=>v==null?'—':'$'+Number(v).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
-const ms=v=>v==null?'—':v+' ms';
-const row=(a,b)=>`<div class='metric'><span>${a}</span><strong>${b}</strong></div>`;
-async function choose(p){profile=p;localStorage.setItem('p6_profile',p);try{lastClose=JSON.parse(localStorage.getItem('p6_last_close_'+profile)||'null')}catch{lastClose=null}await fetch('/api/select?profile='+p,{cache:'no-store'});refresh()}
-document.querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>choose(b.dataset.p));
+async function loadContracts(selected=''){if(!selected)selected=localStorage.getItem('p6_contract_'+profile)||'';const list=await fetch('/api/contracts',{cache:'no-store'}).then(r=>r.json());const el=document.getElementById('contract');if(!Array.isArray(list)){el.innerHTML='<option>No contracts found</option>';return}el.innerHTML=list.map(x=>`<option value="${x.ticker}" ${x.ticker===selected?'selected':''}>${x.label} · ${x.ticker}</option>`).join('');if(list.length&&!selected){await selectContract(list[0].ticker)}}async function selectContract(t){localStorage.setItem('p6_contract_'+profile,t);await fetch('/api/select-market?market='+encodeURIComponent(t),{cache:'no-store'});refresh()}async function choose(p){profile=p;localStorage.setItem('p6_profile',p);await fetch('/api/select?profile='+p,{cache:'no-store'});await loadContracts();refresh()}
+document.querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>choose(b.dataset.p));document.getElementById('contract').onchange=e=>selectContract(e.target.value);
 async function refresh(){try{
- const d=await fetch('/api/state',{cache:'no-store'}).then(r=>r.json());document.querySelectorAll('[data-p]').forEach(b=>b.classList.toggle('on',b.dataset.p===d.profile));
- const closed=(d.seconds_to_close||0)<=0; const finalized=['YES','NO'].includes(d.kalshi_result||''); const sampled=d.coinbase_price_at_kalshi_close!=null;
- if(closed&&finalized&&sampled){lastClose={market_ticker:d.market_ticker,event_ticker:d.event_ticker,close_time_ms:d.close_time_ms,kalshi_result:d.kalshi_result,kalshi_expiration_value:d.kalshi_expiration_value,coinbase_price_at_close:d.coinbase_price_at_kalshi_close,coinbase_close_sample_ms:d.coinbase_close_sample_ms,horizon_label:d.horizon_label};localStorage.setItem('p6_last_close_'+profile,JSON.stringify(lastClose));}
- const c=lastClose; const matched=!!c; const m=document.getElementById('match');m.className='match '+(matched?'good':'wait');m.textContent=matched?`MATCHED CONTRACT · ${c.market_ticker} · Kalshi close aligned to Coinbase sample`:`WAITING FOR FIRST CLOSED ${d.horizon_label||''} CONTRACT`;
- const delta=(c&&c.coinbase_price_at_close!=null&&c.kalshi_expiration_value!=null)?c.coinbase_price_at_close-c.kalshi_expiration_value:null;
+ const d=await fetch('/api/state',{cache:'no-store'}).then(r=>r.json());const ce=document.getElementById('contract');if(ce&&d.market_ticker&&ce.value!==d.market_ticker&&[...ce.options].some(o=>o.value===d.market_ticker))ce.value=d.market_ticker;document.querySelectorAll('[data-p]').forEach(b=>b.classList.toggle('on',b.dataset.p===d.profile));
+ const closed=(d.seconds_to_close||0)<=0;const result=(d.kalshi_result||'').toUpperCase();
+ const strike=d.floor_strike??d.cap_strike;const question=d.strike_type==='less'?`Will Bitcoin close below ${money(strike)}?`:d.strike_type==='between'?`Will Bitcoin close in the target range?`:`Will Bitcoin close at or above ${money(strike)}?`;
+ let kcls='open',kvalue='LIVE',ksub=`${Math.max(0,d.seconds_to_close||0).toFixed(1)} seconds left`;
+ if(closed&&!['YES','NO'].includes(result)){kcls='pending';kvalue='CLOSED';ksub='Waiting for final Kalshi value'}
+ if(closed&&result==='YES'){kcls='yes';kvalue=`${money(d.kalshi_expiration_value)}`;ksub='KALSHI CLOSED · YES'}
+ if(closed&&result==='NO'){kcls='no';kvalue=`${money(d.kalshi_expiration_value)}`;ksub='KALSHI CLOSED · NO'}
+ let move='WAIT',mcls='wait',mreason='Wait for Kalshi to close first.';
+ if(closed&&d.coinbase_price_at_kalshi_close!=null&&d.coinbase_price!=null){const diff=d.coinbase_price-d.coinbase_price_at_kalshi_close;if(diff>0){move='UP';mcls='up';mreason=`Coinbase is ${money(Math.abs(diff))} above its price at the Kalshi close.`}else if(diff<0){move='DOWN';mcls='down';mreason=`Coinbase is ${money(Math.abs(diff))} below its price at the Kalshi close.`}else{move='WAIT';mreason='Coinbase has not moved away from the Kalshi close price yet.'}}
  document.getElementById('root').innerHTML=
- `<div class='card'><div class='label'>KALSHI LAST CLOSED CONTRACT</div><div class='big'>${c?money(c.kalshi_expiration_value):'WAITING'}</div><div class='sub'>${c?`FINAL ${c.kalshi_result} · BTC settlement value`:'No completed contract captured yet'}</div>${row('contract',c?.market_ticker||'—')}${row('exact close',c?.close_time_ms?new Date(c.close_time_ms).toLocaleString():'—')}${row('result',c?.kalshi_result||'—')}${row('final BTC price',money(c?.kalshi_expiration_value))}</div>`+
- `<div class='card'><div class='label'>COINBASE COCKPIT</div><div class='big'>${money(d.coinbase_price)}</div><div class='sub'>Live BTC-USD now</div>${row('Coinbase at same Kalshi close',money(c?.coinbase_price_at_close))}${row('sample after exact close',c?.coinbase_close_sample_ms&&c?.close_time_ms?ms(c.coinbase_close_sample_ms-c.close_time_ms):'—')}${row('Kalshi final vs Coinbase close',delta==null?'—':money(delta))}${row('Coinbase live now',money(d.coinbase_price))}</div>`;
- document.getElementById('foot').textContent=`${d.horizon_label||''} · tracking next ${d.market_ticker||''} silently · live orders OFF`;
+ `<div class='block open'><div class='n'>1</div><div class='q'>${question}</div><div class='v'>${money(d.reference_value)}</div><div class='s'>Kalshi live BTC reference · target ${money(strike)}</div></div>`+
+ `<div class='block ${kcls}'><div class='n'>2</div><div class='q'>Kalshi closes at</div><div class='v'>${kvalue}</div><div class='s'>${ksub}</div></div>`+
+ `<div class='block ${mcls}'><div class='n'>3</div><div class='q'>Lock in Coinbase as data shows</div><div class='v'>${move}</div><div class='s'>${mreason}</div></div>`;
+ document.getElementById('foot').textContent=`Same contract: ${d.market_ticker||'—'} · Coinbase live ${money(d.coinbase_price)} · live orders OFF`;
 }catch(e){document.getElementById('foot').textContent='update failed: '+e}}
-choose(profile);setInterval(refresh,400);
+choose(profile);setInterval(refresh,350);
 </script></body></html>"#;
 
 #[tokio::main]
@@ -730,6 +899,7 @@ async fn main() -> Result<()> {
             ..Default::default()
         }),
         selected_profile: RwLock::new(initial),
+        selected_market: RwLock::new(String::new()),
     });
     tokio::spawn(poll_loop(Arc::clone(&shared), cfg.clone()));
     let listener = TcpListener::bind(&cfg.bind)
