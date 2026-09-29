@@ -107,6 +107,8 @@ struct DashboardState {
     coinbase_move_1s: Option<f64>,
     coinbase_move_3s: Option<f64>,
     coinbase_poll_rtt_ms: Option<u64>,
+    coinbase_price_at_kalshi_close: Option<f64>,
+    coinbase_close_sample_ms: Option<u64>,
     reference_value: Option<f64>,
     reference_timestamp_ms: Option<u64>,
     reference_age_ms: Option<u64>,
@@ -470,55 +472,6 @@ fn shadow_decision(s: &mut DashboardState, cfg: &Config, id: &MarketIdentity) {
     s.net_roi_if_correct = Some(roi);
 }
 
-fn update_coinbase_action(s: &mut DashboardState, id: &MarketIdentity) {
-    s.coinbase_action = "WAIT".into();
-    s.coinbase_action_reason = "wait for Kalshi to close and publish the contract result".into();
-    if s.seconds_to_close > 0.0 {
-        return;
-    }
-    if !matches!(s.kalshi_result.as_str(), "YES" | "NO") {
-        s.coinbase_action_reason = format!(
-            "Kalshi is {} but the final YES/NO result is not published yet",
-            s.market_status
-        );
-        return;
-    }
-    if id.series != "KXBTC15M" {
-        s.coinbase_action = "OBSERVE".into();
-        s.coinbase_action_reason = format!(
-            "Kalshi result {} confirms the settlement rule, but this {} contract does not by itself prove BTC's next direction; collect post-close Coinbase response before using it as a directional strategy",
-            s.kalshi_result, s.horizon_label
-        );
-        return;
-    }
-    let expected_up = s.kalshi_result == "YES";
-    let m1 = s.coinbase_move_1s.unwrap_or(0.0);
-    let m3 = s.coinbase_move_3s.unwrap_or(0.0);
-    let confirms = if expected_up {
-        m1 >= 0.0 && m3 >= 0.0
-    } else {
-        m1 <= 0.0 && m3 <= 0.0
-    };
-    if confirms {
-        s.coinbase_action = if expected_up {
-            "LONG BIAS"
-        } else {
-            "SHORT BIAS"
-        }
-        .into();
-        s.coinbase_action_reason = format!(
-            "Kalshi finalized {} and Coinbase 1s/3s movement currently confirms the same direction. Manual Coinbase action only; no order is submitted.",
-            s.kalshi_result
-        );
-    } else {
-        s.coinbase_action = "WAIT".into();
-        s.coinbase_action_reason = format!(
-            "Kalshi finalized {}, but Coinbase has not confirmed that direction on both 1s and 3s movement",
-            s.kalshi_result
-        );
-    }
-}
-
 async fn poll_loop(shared: Arc<Shared>, cfg: Config) {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
@@ -528,12 +481,16 @@ async fn poll_loop(shared: Arc<Shared>, cfg: Config) {
     let mut active_profile = String::new();
     let mut identity: Option<MarketIdentity> = None;
     let mut cb_history = VecDeque::new();
+    let mut close_sample_market = String::new();
+    let mut close_sample: Option<(u64, f64)> = None;
     loop {
         let selected = shared.selected_profile.read().await.clone();
         if selected != active_profile {
             active_profile = selected.clone();
             identity = None;
             cb_history.clear();
+            close_sample_market.clear();
+            close_sample = None;
             *shared.state.write().await = DashboardState {
                 profile: selected,
                 horizon_label: "loading".into(),
@@ -559,6 +516,10 @@ async fn poll_loop(shared: Arc<Shared>, cfg: Config) {
             }
         }
         let Some(id) = identity.clone() else { continue };
+        if close_sample_market != id.market_ticker {
+            close_sample_market = id.market_ticker.clone();
+            close_sample = None;
+        }
         let market_url = format!("{KALSHI_BASE}/markets/{}", id.market_ticker);
         let ref_url = format!(
             "{KALSHI_BASE}/live_data/events/{}?range=15min",
@@ -578,6 +539,11 @@ async fn poll_loop(shared: Arc<Shared>, cfg: Config) {
         };
         let received = wall_ms();
         let cb_price = money(&cb, "price");
+        if close_sample.is_none() && received >= id.close_time_ms {
+            if let Some(price) = cb_price {
+                close_sample = Some((received, price));
+            }
+        }
         if let Some(p) = cb_price {
             cb_history.push_back(TimedPrice {
                 at_ms: received,
@@ -622,6 +588,8 @@ async fn poll_loop(shared: Arc<Shared>, cfg: Config) {
             coinbase_move_1s: cb_price.and_then(|p| movement(&cb_history, received, 1000, p)),
             coinbase_move_3s: cb_price.and_then(|p| movement(&cb_history, received, 3000, p)),
             coinbase_poll_rtt_ms: Some(cb_rtt),
+            coinbase_price_at_kalshi_close: close_sample.map(|x| x.1),
+            coinbase_close_sample_ms: close_sample.map(|x| x.0),
             reference_value: reference.map(|x| x.1),
             reference_timestamp_ms: reference.map(|x| x.0),
             reference_age_ms: reference.map(|x| received.saturating_sub(x.0)),
@@ -651,7 +619,6 @@ async fn poll_loop(shared: Arc<Shared>, cfg: Config) {
             ..Default::default()
         };
         shadow_decision(&mut next, &cfg, &id);
-        update_coinbase_action(&mut next, &id);
         *shared.state.write().await = next;
         sleep(Duration::from_millis(cfg.poll_ms)).await;
     }
@@ -717,40 +684,27 @@ async fn handle(mut socket: TcpStream, shared: Arc<Shared>) -> Result<()> {
     Ok(())
 }
 
-const HTML: &str = r#"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Private BTC Decision Cockpit</title><style>
-:root{font-family:Inter,system-ui,sans-serif;background:#071018;color:#eef5f9}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at top,#102737,#071018 48%);min-height:100vh}.wrap{max-width:1180px;margin:auto;padding:16px}.top{display:flex;justify-content:space-between;gap:12px;align-items:center}.badge{padding:7px 10px;border:1px solid #294454;border-radius:999px;font-size:12px;color:#a5bac6}.profiles{display:flex;gap:8px;flex-wrap:wrap;margin:12px 0}.profiles button{background:#0d1922;color:#b8cbd6;border:1px solid #294454;border-radius:10px;padding:10px 16px;font-weight:700}.profiles button.on{background:#18384a;color:#fff;border-color:#47778f}.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}.card{background:#0d1922;border:1px solid #1d3443;border-radius:18px;padding:18px;box-shadow:0 12px 32px #0005;min-height:390px}.label{font-size:11px;text-transform:uppercase;letter-spacing:.12em;color:#7793a4}.big{font-size:30px;font-weight:850;margin-top:8px}.sub{font-size:13px;color:#a2b6c1;margin-top:6px;line-height:1.4}.metric{display:flex;justify-content:space-between;gap:12px;border-top:1px solid #17303f;padding:9px 0;font-size:13px}.metric:first-of-type{margin-top:14px}.signal{font-size:42px;font-weight:900;margin:22px 0 8px}.LONG{color:#55e38b}.SHORT{color:#ff7474}.WAIT,.OBSERVE{color:#f2c96f}.rule{font-size:12px;line-height:1.45;color:#9fb5c2;margin-top:12px;border-top:1px solid #17303f;padding-top:12px}.whale{margin-top:16px;padding-top:14px;border-top:1px solid #294454}.whalegrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}.whale input,.whale select,.whale button{width:100%;background:#071018;color:#eef5f9;border:1px solid #294454;border-radius:9px;padding:9px}.whale button{grid-column:span 2;font-weight:800;background:#18384a}.whalestatus{font-size:16px;font-weight:800;margin-top:10px}.warn{margin-top:12px;padding:11px;border-radius:10px;background:#231d0d;color:#f6d987}.foot{margin-top:12px;font-size:11px;color:#6f8999}.err{color:#ff8f8f}@media(max-width:850px){.grid{grid-template-columns:1fr}.card{min-height:0}.top{flex-direction:column;align-items:flex-start}.signal{font-size:36px}}</style></head><body><div class='wrap'><div class='top'><div><div class='label'>PRIVATE · PHASE 6</div><h1>Kalshi → Coinbase Timing Cockpit</h1></div><div class='badge'>MANUAL COINBASE ACTION · LIVE ORDERS OFF</div></div><div class='profiles'><button data-p='15m'>15 MIN</button><button data-p='1h'>1 HOUR</button><button data-p='24h'>DAILY / ~24H</button></div><div id='root' class='grid'></div><div class='warn'>Logic: do nothing on Coinbase until the selected live Kalshi contract has actually closed and published its result. Whale Confirmation is user-supplied from a public or authorized source and never inferred from anonymous order-book size. It is scored only if saved before that contract closes.</div><div class='foot' id='foot'></div></div><script>
-let profile=localStorage.getItem('p6_profile')||'15m';
+const HTML: &str = r#"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'><title>Kalshi Coinbase Close Cockpit</title><style>
+:root{font-family:Inter,system-ui,sans-serif;background:#071018;color:#eef5f9}*{box-sizing:border-box}body{margin:0;background:#071018;min-height:100vh}.wrap{max-width:980px;margin:auto;padding:16px}.top{display:flex;justify-content:space-between;gap:12px;align-items:center}.badge{padding:8px 11px;border:1px solid #294454;border-radius:999px;font-size:12px;color:#a5bac6}.profiles{display:flex;gap:8px;margin:14px 0;flex-wrap:wrap}.profiles button{background:#0d1922;color:#b8cbd6;border:1px solid #294454;border-radius:10px;padding:10px 16px;font-weight:800}.profiles button.on{background:#18384a;color:white}.match{margin:12px 0;padding:12px;border-radius:12px;border:1px solid #294454;background:#0d1922;font-weight:800}.good{color:#55e38b}.wait{color:#f2c96f}.grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.card{background:#0d1922;border:1px solid #1d3443;border-radius:18px;padding:20px;min-height:330px}.label{font-size:12px;text-transform:uppercase;letter-spacing:.12em;color:#7793a4}.big{font-size:34px;font-weight:900;margin:10px 0}.sub{font-size:13px;color:#a2b6c1;line-height:1.45}.metric{display:flex;justify-content:space-between;gap:12px;border-top:1px solid #17303f;padding:10px 0;font-size:14px}.metric:first-of-type{margin-top:16px}.foot{margin-top:12px;font-size:11px;color:#6f8999}@media(max-width:760px){.grid{grid-template-columns:1fr}.top{flex-direction:column;align-items:flex-start}.card{min-height:0}}</style></head><body><div class='wrap'><div class='top'><div><div class='label'>PRIVATE</div><h1>Kalshi Close → Coinbase</h1></div><div class='badge'>LIVE ORDERS OFF</div></div><div class='profiles'><button data-p='15m'>15 MIN</button><button data-p='1h'>1 HOUR</button><button data-p='24h'>DAILY / ~24H</button></div><div id='match' class='match wait'>WAITING FOR CONTRACT</div><div id='root' class='grid'></div><div class='foot' id='foot'></div></div><script>
+localStorage.removeItem('p6_whale_signals');localStorage.removeItem('p6_whale_history');let profile=localStorage.getItem('p6_profile')||'15m';
+let lastClose=null;try{lastClose=JSON.parse(localStorage.getItem('p6_last_close_'+profile)||'null')}catch{}
 const money=v=>v==null?'—':'$'+Number(v).toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
-const pct=v=>v==null?'—':(Number(v)*100).toFixed(1)+'%'; const ms=v=>v==null?'—':v+' ms';
+const ms=v=>v==null?'—':v+' ms';
 const row=(a,b)=>`<div class='metric'><span>${a}</span><strong>${b}</strong></div>`;
-const loadJSON=(k,d)=>{try{return JSON.parse(localStorage.getItem(k)||JSON.stringify(d))}catch{return d}};
-const saveJSON=(k,v)=>localStorage.setItem(k,JSON.stringify(v));
-let whaleSignals=loadJSON('p6_whale_signals',{}); let whaleHistory=loadJSON('p6_whale_history',[]);
-function scoreWhale(d){
-  const w=whaleSignals[d.market_ticker];
-  if(w && ['YES','NO'].includes(d.kalshi_result) && w.setAt < d.close_time_ms && !whaleHistory.some(x=>x.market===d.market_ticker)){
-    whaleHistory.push({market:d.market_ticker,label:w.label,source:w.source,side:w.side,result:d.kalshi_result,correct:w.side===d.kalshi_result,setAt:w.setAt,settledAt:Date.now()});
-    whaleHistory=whaleHistory.slice(-100); saveJSON('p6_whale_history',whaleHistory);
-  }
-}
-function whaleStats(){const n=whaleHistory.length,w=whaleHistory.filter(x=>x.correct).length;return {n,w,rate:n?w/n:null,label:n<10?'INSUFFICIENT HISTORY':`${w}/${n} correct · ${(w/n*100).toFixed(1)}%`}}
-function whaleState(d){const w=whaleSignals[d.market_ticker];if(!w)return {text:'UNKNOWN',detail:'No tracked participant signal saved for this contract.'};if(['YES','NO'].includes(d.kalshi_result))return {text:w.side===d.kalshi_result?'AGREED WITH RESULT':'DISAGREED WITH RESULT',detail:`${w.label||'Tracked participant'} was ${w.side} · source ${w.source}.`};return {text:`TRACKING ${w.side}`,detail:`${w.label||'Tracked participant'} · ${w.source} · saved before close.`}}
-async function choose(p){profile=p;localStorage.setItem('p6_profile',p);await fetch('/api/select?profile='+p,{cache:'no-store'});refresh()}
+async function choose(p){profile=p;localStorage.setItem('p6_profile',p);try{lastClose=JSON.parse(localStorage.getItem('p6_last_close_'+profile)||'null')}catch{lastClose=null}await fetch('/api/select?profile='+p,{cache:'no-store'});refresh()}
 document.querySelectorAll('[data-p]').forEach(b=>b.onclick=()=>choose(b.dataset.p));
-function whaleEditor(d){const w=whaleSignals[d.market_ticker]||{};const locked=(d.seconds_to_close||0)<=0;return `<div class='whale'><div class='label'>WHALE CONFIRMATION · USER-SUPPLIED</div><div class='whalegrid'><input id='wlabel' placeholder='participant label' value='${(w.label||'').replaceAll("'",'&#39;')}' ${locked?'disabled':''}><select id='wsource' ${locked?'disabled':''}><option ${w.source==='PUBLIC'?'selected':''}>PUBLIC</option><option ${w.source==='AUTHORIZED'?'selected':''}>AUTHORIZED</option></select><select id='wside' ${locked?'disabled':''}><option value=''>UNKNOWN</option><option ${w.side==='YES'?'selected':''}>YES</option><option ${w.side==='NO'?'selected':''}>NO</option></select><button id='wsave' ${locked?'disabled':''}>SAVE FOR THIS CONTRACT</button></div><div class='sub'>Identity/side is not inferred by the app. Save only a position you actually know from a public or authorized source before close.</div></div>`}
 async function refresh(){try{
-  let d=await fetch('/api/state',{cache:'no-store'}).then(r=>r.json()); scoreWhale(d);
-  document.querySelectorAll('[data-p]').forEach(b=>b.classList.toggle('on',b.dataset.p===d.profile));
-  let a=d.coinbase_action||'WAIT',cls=a.includes('LONG')?'LONG':a.includes('SHORT')?'SHORT':a==='OBSERVE'?'OBSERVE':'WAIT';
-  let ws=whaleState(d),stats=whaleStats();
-  document.getElementById('root').innerHTML=
-  `<div class='card'><div class='label'>1 · KALSHI — WAIT FOR DONE</div><div class='big'>${d.kalshi_result||d.market_status||'—'}</div><div class='sub'>${d.horizon_label||''} · ${d.rule_label||''}</div>${row('status',d.market_status||'—')}${row('seconds to close',Number(d.seconds_to_close||0).toFixed(1))}${row('YES bid / ask',`${pct(d.yes_bid)} / ${pct(d.yes_ask)}`)}${row('NO bid / ask',`${pct(d.no_bid)} / ${pct(d.no_ask)}`)}${row('opened',d.open_time_ms?new Date(d.open_time_ms).toLocaleString():'—')}${row('closes',d.close_time_ms?new Date(d.close_time_ms).toLocaleString():'—')}${row('post-close elapsed',d.post_close_elapsed_ms==null?'—':ms(d.post_close_elapsed_ms))}${row('final value',money(d.kalshi_expiration_value))}<div class='rule'>${d.rules_primary||'—'}</div></div>`+
-  `<div class='card'><div class='label'>2 · COINBASE — LIVE AFTER CLOSE</div><div class='big'>${money(d.coinbase_price)}</div><div class='sub'>BTC-USD continues trading while Kalshi transitions through close / determine / finalize.</div>${row('1s move',money(d.coinbase_move_1s))}${row('3s move',money(d.coinbase_move_3s))}${row('BRTI reference',money(d.reference_value))}${row('rule margin at latest reference',money(d.rule_margin))}${row('Coinbase poll RTT',ms(d.coinbase_poll_rtt_ms))}${row('Kalshi poll RTT',ms(d.kalshi_poll_rtt_ms))}</div>`+
-  `<div class='card'><div class='label'>3 · WHAT TO DO ON COINBASE</div><div class='signal ${cls}'>${a}</div><div class='sub'>${d.coinbase_action_reason||''}</div>${row('Kalshi result',d.kalshi_result||'NOT YET')}${row('Kalshi status',d.market_status||'—')}${row('Coinbase 1s',money(d.coinbase_move_1s))}${row('Coinbase 3s',money(d.coinbase_move_3s))}<div class='whale'><div class='label'>WHALE CONFIRMATION</div><div class='whalestatus'>${ws.text}</div><div class='sub'>${ws.detail}</div>${row('tracked history',stats.label)}${row('samples',String(stats.n))}</div>${whaleEditor(d)}${row('automatic orders','OFF')}</div>`;
-  const save=document.getElementById('wsave'); if(save)save.onclick=()=>{const side=document.getElementById('wside').value;const source=document.getElementById('wsource').value;const label=document.getElementById('wlabel').value.trim();if(!['YES','NO'].includes(side))return;if((d.seconds_to_close||0)<=0)return;whaleSignals[d.market_ticker]={side,source,label,setAt:Date.now()};saveJSON('p6_whale_signals',whaleSignals);refresh()};
-  document.getElementById('foot').innerHTML=`${d.series_ticker||''} · ${d.event_ticker||''} · ${d.market_ticker||''} · ${d.transport||''}${d.error?` · <span class='err'>${d.error}</span>`:''}`;
-}catch(e){document.getElementById('foot').textContent='dashboard update failed: '+e}}
-choose(profile);setInterval(refresh,500);
+ const d=await fetch('/api/state',{cache:'no-store'}).then(r=>r.json());document.querySelectorAll('[data-p]').forEach(b=>b.classList.toggle('on',b.dataset.p===d.profile));
+ const closed=(d.seconds_to_close||0)<=0; const finalized=['YES','NO'].includes(d.kalshi_result||''); const sampled=d.coinbase_price_at_kalshi_close!=null;
+ if(closed&&finalized&&sampled){lastClose={market_ticker:d.market_ticker,event_ticker:d.event_ticker,close_time_ms:d.close_time_ms,kalshi_result:d.kalshi_result,kalshi_expiration_value:d.kalshi_expiration_value,coinbase_price_at_close:d.coinbase_price_at_kalshi_close,coinbase_close_sample_ms:d.coinbase_close_sample_ms,horizon_label:d.horizon_label};localStorage.setItem('p6_last_close_'+profile,JSON.stringify(lastClose));}
+ const c=lastClose; const matched=!!c; const m=document.getElementById('match');m.className='match '+(matched?'good':'wait');m.textContent=matched?`MATCHED CONTRACT · ${c.market_ticker} · Kalshi close aligned to Coinbase sample`:`WAITING FOR FIRST CLOSED ${d.horizon_label||''} CONTRACT`;
+ const delta=(c&&c.coinbase_price_at_close!=null&&c.kalshi_expiration_value!=null)?c.coinbase_price_at_close-c.kalshi_expiration_value:null;
+ document.getElementById('root').innerHTML=
+ `<div class='card'><div class='label'>KALSHI LAST CLOSED CONTRACT</div><div class='big'>${c?money(c.kalshi_expiration_value):'WAITING'}</div><div class='sub'>${c?`FINAL ${c.kalshi_result} · BTC settlement value`:'No completed contract captured yet'}</div>${row('contract',c?.market_ticker||'—')}${row('exact close',c?.close_time_ms?new Date(c.close_time_ms).toLocaleString():'—')}${row('result',c?.kalshi_result||'—')}${row('final BTC price',money(c?.kalshi_expiration_value))}</div>`+
+ `<div class='card'><div class='label'>COINBASE COCKPIT</div><div class='big'>${money(d.coinbase_price)}</div><div class='sub'>Live BTC-USD now</div>${row('Coinbase at same Kalshi close',money(c?.coinbase_price_at_close))}${row('sample after exact close',c?.coinbase_close_sample_ms&&c?.close_time_ms?ms(c.coinbase_close_sample_ms-c.close_time_ms):'—')}${row('Kalshi final vs Coinbase close',delta==null?'—':money(delta))}${row('Coinbase live now',money(d.coinbase_price))}</div>`;
+ document.getElementById('foot').textContent=`${d.horizon_label||''} · tracking next ${d.market_ticker||''} silently · live orders OFF`;
+}catch(e){document.getElementById('foot').textContent='update failed: '+e}}
+choose(profile);setInterval(refresh,400);
 </script></body></html>"#;
 
 #[tokio::main]
